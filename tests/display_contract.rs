@@ -642,6 +642,47 @@ fn long_tool_output_has_short_preview_and_clickable_complete_file() {
 }
 
 #[test]
+fn write_file_summarizes_contents_in_running_and_completed_panels() {
+    let contents = "payload line\n".repeat(100);
+    let call = ToolCall {
+        id: "write".into(),
+        name: "write_file".into(),
+        arguments: json!({"path": "notes.txt", "contents": contents}),
+    };
+    let result = ToolResult {
+        tool_call_id: call.id.clone(),
+        name: call.name.clone(),
+        status: ToolStatus::Success,
+        content: format!("Success\n\nDiff:\n{}", "+payload line\n".repeat(100)),
+        images: Vec::new(),
+        elapsed_ms: None,
+        subagent_usages: Vec::new(),
+    };
+    let display = TerminalDisplay::new();
+    let completed = display.format_tool_result_for_call(&result, Some(&call));
+    let mut live = LiveRenderer::new(100, 24);
+    live.start("Working");
+    for panel in [
+        display.format_tool_start(&call),
+        live.tool_start(&call),
+        completed.clone(),
+    ] {
+        assert!(panel.contains("path=notes.txt"));
+        assert!(panel.contains("contents=[1300 bytes]"));
+        assert!(!panel.contains("payload line"));
+    }
+    let (url, _) = completed
+        .split_once("\x1b]8;;")
+        .unwrap()
+        .1
+        .split_once("\x1b\\")
+        .unwrap();
+    let path = url::Url::parse(url).unwrap().to_file_path().unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), result.content);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn short_tool_output_has_no_file_link() {
     let display = TerminalDisplay::new();
     let rendered = display.format_tool_result(&ToolResult {
@@ -657,20 +698,100 @@ fn short_tool_output_has_no_file_link() {
     assert!(rendered.contains("line 2"));
 }
 
-#[test]
-fn shell_command_panel_shows_full_command_without_truncation() {
-    let display = TerminalDisplay::new();
-    let long_command = format!("printf '{}'", "0123456789".repeat(30));
-    let rendered = display.format_tool_start(&ToolCall {
-        id: "call_1".to_string(),
-        name: "run_shell_command".to_string(),
-        arguments: json!({"cmd": long_command, "timeout": 30}),
-    });
+fn read_linked_text(rendered: &str, label: &str) -> String {
+    let (before, _) = rendered.split_once(&format!("\x1b\\{label}")).unwrap();
+    let (_, url) = before.rsplit_once("\x1b]8;;").unwrap();
+    let path = url::Url::parse(url).unwrap().to_file_path().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    text
+}
 
-    assert!(rendered.contains("cmd=printf"));
-    assert!(rendered.contains("7890123456789"));
-    assert!(!rendered.contains('…'));
-    assert!(!rendered.contains("..."));
+#[test]
+fn long_shell_commands_and_browser_scripts_have_compact_previews_and_links() {
+    let display = TerminalDisplay::new();
+    for (name, key, label) in [
+        ("run_shell_command", "cmd", "Open full command"),
+        (
+            "anonymous_browser_session",
+            "javascript",
+            "Open full script",
+        ),
+    ] {
+        for payload in ["first line\n".repeat(100), "first line ".repeat(100)] {
+            let payload = format!("{payload}hidden tail");
+            let call = ToolCall {
+                id: "long".into(),
+                name: name.into(),
+                arguments: json!({(key): payload}),
+            };
+            let result = ToolResult {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                status: ToolStatus::Success,
+                content: "done".into(),
+                elapsed_ms: None,
+                subagent_usages: Vec::new(),
+                images: Vec::new(),
+            };
+            let start = display.format_tool_start(&call);
+            let done = display.format_tool_result_for_call(&result, Some(&call));
+            let mut live = LiveRenderer::new(100, 24);
+            live.start("Working");
+            for rendered in [&start, &done, &live.tool_start(&call)] {
+                assert!(rendered.contains("first line"));
+                assert!(!rendered.contains("hidden tail"));
+                assert!(rendered.contains('…'));
+            }
+            assert_eq!(read_linked_text(&done, label), payload);
+            assert!(!start.contains(label));
+        }
+    }
+}
+
+#[test]
+fn search_replace_summarizes_both_payloads_and_keeps_the_linked_diff() {
+    let display = TerminalDisplay::new();
+    let call = ToolCall {
+        id: "edit".into(),
+        name: "search_replace".into(),
+        arguments: json!({"path": "notes.txt", "old_text": "old\n".repeat(100), "new_text": "new\n".repeat(200)}),
+    };
+    let diff = "Successfully replaced 1 occurrence(s)\n\nDiff:\n-old\n+new\n";
+    let result = ToolResult {
+        tool_call_id: call.id.clone(),
+        name: call.name.clone(),
+        status: ToolStatus::Success,
+        content: diff.into(),
+        elapsed_ms: None,
+        subagent_usages: Vec::new(),
+        images: Vec::new(),
+    };
+    let done = display.format_tool_result_for_call(&result, Some(&call));
+    assert!(done.contains("path=notes.txt"));
+    assert!(done.contains("old_text=[400 bytes]"));
+    assert!(done.contains("new_text=[800 bytes]"));
+    assert_eq!(read_linked_text(&done, "Open full output"), diff);
+}
+
+#[test]
+fn long_communicate_messages_keep_progress_style_and_link_to_full_text() {
+    let display = TerminalDisplay::new();
+    let content = "first\nsecond\nhidden tail\n".to_owned();
+    let rendered = display.format_tool_result(&ToolResult {
+        tool_call_id: "progress".into(),
+        name: "communicate".into(),
+        status: ToolStatus::Success,
+        content: content.clone(),
+        elapsed_ms: Some(12),
+        subagent_usages: Vec::new(),
+        images: Vec::new(),
+    });
+    assert!(rendered.contains("first\nsecond"));
+    assert!(!rendered.contains("hidden tail"));
+    assert!(rendered.contains("12ms"));
+    assert!(!rendered.contains("╭─"));
+    assert_eq!(read_linked_text(&rendered, "Open full output"), content);
 }
 
 #[test]

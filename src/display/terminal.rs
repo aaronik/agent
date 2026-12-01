@@ -285,7 +285,7 @@ impl TerminalDisplay {
             VisualToolStatus::Running,
             Some(&Local::now().format("%H:%M:%S").to_string()),
         );
-        let body = tool_call_body(call);
+        let body = tool_call_body(call, false);
         format_panel(&title, &body)
     }
 
@@ -315,10 +315,13 @@ impl TerminalDisplay {
                 .elapsed_ms
                 .map(|elapsed_ms| format!(" ({})", format_elapsed(elapsed_ms)))
                 .unwrap_or_default();
-            return format!(
-                "{DIM}{ITALIC}{}{elapsed}{RESET}\n",
-                sanitize_terminal_text(result.content.trim())
-            );
+            let message = sanitize_terminal_text(result.content.trim());
+            if let Some(preview) = preview_tool_output(&message)
+                && let Ok(link) = full_text_link(&result.content, "Open full output")
+            {
+                return format!("{DIM}{ITALIC}{preview}…{elapsed}{RESET}\n{link}\n");
+            }
+            return format!("{DIM}{ITALIC}{message}{elapsed}{RESET}\n");
         }
 
         let exit_code = extract_shell_exit_code(&result.name, &result.content);
@@ -328,7 +331,7 @@ impl TerminalDisplay {
             .map(|active| active.triggered_at.as_str());
         let title = tool_result_title(&result.name, visual_status, result.elapsed_ms, triggered_at);
         let mut body = call
-            .map(|active| tool_call_body(&active.call))
+            .map(|active| tool_call_body(&active.call, true))
             .unwrap_or_default();
         let result_content = sanitize_terminal_text(&remove_shell_exit_code_marker(
             &result.name,
@@ -337,7 +340,7 @@ impl TerminalDisplay {
         if !result_content.trim().is_empty() {
             let preview = preview_tool_output(&result_content);
             if let Some(preview) = preview {
-                if let Ok(link) = full_output_link(&result.content) {
+                if let Ok(link) = full_text_link(&result.content, "Open full output") {
                     let preview = format_tool_content(&result.name, &preview);
                     body.extend(preview.lines().map(str::to_string));
                     body.push(styled(DIM, "…"));
@@ -419,14 +422,14 @@ fn format_elapsed(elapsed_ms: u64) -> String {
     }
 }
 
-fn tool_call_body(call: &ToolCall) -> Vec<String> {
-    format_args_lines(call)
+fn tool_call_body(call: &ToolCall, link_full_text: bool) -> Vec<String> {
+    format_args_lines(call, link_full_text)
         .into_iter()
         .map(|line| styled(DIM, &line))
         .collect()
 }
 
-fn format_args_lines(call: &ToolCall) -> Vec<String> {
+fn format_args_lines(call: &ToolCall, link_full_text: bool) -> Vec<String> {
     let Some(args) = call.arguments.as_object() else {
         return Vec::new();
     };
@@ -436,9 +439,41 @@ fn format_args_lines(call: &ToolCall) -> Vec<String> {
 
     let mut lines = Vec::new();
     for (key, value) in args {
-        let rendered = match value {
-            serde_json::Value::String(value) => sanitize_terminal_text(value),
-            other => sanitize_terminal_text(&other.to_string()),
+        let field = (call.name.as_str(), key.as_str());
+        let raw = value.as_str();
+        if matches!(
+            field,
+            ("write_file", "contents") | ("search_replace", "old_text" | "new_text")
+        ) && let Some(text) = raw
+        {
+            lines.push(format!("{key}=[{} bytes]", text.len()));
+            continue;
+        }
+        let rendered = match raw {
+            Some(text) => sanitize_terminal_text(text),
+            None => sanitize_terminal_text(&value.to_string()),
+        };
+        let label = match field {
+            ("run_shell_command", "cmd") => Some("Open full command"),
+            ("anonymous_browser_session", "javascript") => Some("Open full script"),
+            _ => None,
+        };
+        let preview = if label.is_some() || field == ("communicate", "message") {
+            preview_tool_output(&rendered)
+        } else {
+            None
+        };
+        let link = if link_full_text {
+            label.zip(raw).and_then(|(label, text)| {
+                preview.as_ref()?;
+                full_text_link(text, label).ok()
+            })
+        } else {
+            None
+        };
+        let rendered = match preview {
+            Some(preview) if !link_full_text || link.is_some() => format!("{preview}…"),
+            _ => rendered,
         };
         let mut rendered_lines = rendered.lines();
         if let Some(first) = rendered_lines.next() {
@@ -447,6 +482,7 @@ fn format_args_lines(call: &ToolCall) -> Vec<String> {
         } else {
             lines.push(format!("{key}="));
         }
+        lines.extend(link);
     }
     lines
 }
@@ -465,16 +501,16 @@ fn preview_tool_output(content: &str) -> Option<String> {
     Some(preview.chars().take(TOOL_PREVIEW_MAX_CHARS).collect())
 }
 
-fn full_output_link(content: &str) -> io::Result<String> {
+fn full_text_link(content: &str, label: &str) -> io::Result<String> {
     let mut file = tempfile::Builder::new()
         .prefix("agent-tool-output-")
         .suffix(".txt")
         .tempfile()?;
     file.write_all(content.as_bytes())?;
-    let (_, path) = file.keep()?;
-    let url = url::Url::from_file_path(&path)
+    let url = url::Url::from_file_path(file.path())
         .map_err(|_| io::Error::other("cannot create file URL for tool output"))?;
-    Ok(format!("\x1b]8;;{url}\x1b\\Open full output\x1b]8;;\x1b\\"))
+    file.keep()?;
+    Ok(format!("\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\"))
 }
 
 fn format_tool_content(name: &str, content: &str) -> String {

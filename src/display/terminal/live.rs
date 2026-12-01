@@ -182,7 +182,7 @@ impl LiveRenderer {
                 .map(|intent| format!("  {intent}"))
                 .unwrap_or_default()
         ));
-        let args = super::format_args_lines(call)
+        let args = super::format_args_lines(call, false)
             .into_iter()
             .filter(|line| !line.starts_with("intent="))
             .collect::<Vec<_>>()
