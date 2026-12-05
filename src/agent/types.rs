@@ -34,8 +34,18 @@ pub struct ToolResult {
     pub elapsed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagent_usages: Vec<SubagentUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_edit: Option<ToolContextEdit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
+}
+
+// Relative to the edit's own message, so /compact can move the recent suffix
+// without retargeting its edits to different tool results.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolContextEdit {
+    pub(crate) messages_back: usize,
+    pub(crate) kept_text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

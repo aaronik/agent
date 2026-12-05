@@ -354,6 +354,7 @@ fn interrupted_tool_output(call: &ToolCall) -> AgentMessage {
         content: "[HARNESS] Tool execution was interrupted or its result was not saved. The outcome is unknown; it may have had side effects. Verify the current state before retrying.".to_string(),
         elapsed_ms: None,
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: Vec::new(),
     })
 }

@@ -1218,6 +1218,7 @@ async fn provider_repairs_interrupted_tool_history_without_reexecuting_calls() {
                         content: "real output".into(),
                         elapsed_ms: None,
                         subagent_usages: Vec::new(),
+                        context_edit: None,
                         images: Vec::new(),
                     }));
                 }
@@ -1624,6 +1625,7 @@ async fn chat_provider_sends_screenshot_tool_image_to_vision_model() {
                     content: "Screenshot of https://example.org/".into(),
                     elapsed_ms: None,
                     subagent_usages: Vec::new(),
+                    context_edit: None,
                     images: vec![ImageAttachment {
                         media_type: "image/png".into(),
                         data: "aGVsbG8=".into(),
@@ -1726,6 +1728,7 @@ async fn responses_provider_sends_screenshot_tool_image_to_vision_model() {
                     content: "Screenshot".into(),
                     elapsed_ms: None,
                     subagent_usages: Vec::new(),
+                    context_edit: None,
                     images: vec![ImageAttachment {
                         media_type: "image/png".into(),
                         data: "aGVsbG8=".into(),
@@ -1775,4 +1778,124 @@ async fn monitor_event_is_sent_to_chat_provider_as_labeled_non_user_input() {
         .await
         .unwrap();
     assert_eq!(response.content, "acknowledged");
+}
+
+#[tokio::test]
+async fn trimming_batches_with_the_next_action_and_can_restore_the_saved_result() {
+    use agent_rs::agent::ToolStatus;
+    use agent_rs::tools::ToolDefinition;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TrimProvider(std::sync::Arc<AtomicUsize>);
+
+    fn call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        }
+    }
+
+    #[async_trait]
+    impl Provider for TrimProvider {
+        async fn complete(
+            &self,
+            messages: &[AgentMessage],
+            tools: &[ToolDefinition],
+        ) -> Result<AssistantMessage, ProviderError> {
+            assert!(tools.iter().any(|tool| tool.name == "manage_tool_output"));
+            let requests = self.0.fetch_add(1, Ordering::Relaxed);
+            let tool_calls = match requests {
+                0 => vec![call(
+                    "call_0",
+                    "run_shell_command",
+                    json!({
+                        "intent": "simulate a failing build",
+                        "cmd": "printf '%2048s\\n' STALE_LOG; echo 'error: missing semicolon'; exit 1",
+                        "timeout": 5,
+                    }),
+                )],
+                1 => {
+                    assert!(messages[2].content().contains("STALE_LOG"));
+                    assert!(messages[2].content().contains("[Tool output #3]"));
+                    vec![
+                        call(
+                            "trim",
+                            "manage_tool_output",
+                            json!({"result": 3, "action": "trim", "keep": ["error: missing semicolon", "(exit code: 1)"]}),
+                        ),
+                        // A provider may reuse call IDs in a later batch.
+                        call(
+                            "call_0",
+                            "run_shell_command",
+                            json!({"intent": "continue the task", "cmd": "echo next-action", "timeout": 5}),
+                        ),
+                    ]
+                }
+                2 | 3 => {
+                    let AgentMessage::Tool(result) = &messages[2] else {
+                        panic!("lost tool result")
+                    };
+                    assert_eq!(result.tool_call_id, "call_0");
+                    assert_eq!(result.status, ToolStatus::Success);
+                    assert!(result.content.contains("(exit code: 1)"));
+                    assert!(result.content.contains("error: missing semicolon"));
+                    assert!(!result.content.contains("STALE_LOG"));
+                    assert!(messages[4].content().contains("Trimmed"));
+                    assert!(messages[5].content().contains("next-action"));
+                    if requests == 2 {
+                        Vec::new()
+                    } else {
+                        vec![call(
+                            "restore",
+                            "manage_tool_output",
+                            json!({"result": 3, "action": "restore"}),
+                        )]
+                    }
+                }
+                4 => {
+                    assert!(messages[2].content().contains("STALE_LOG"));
+                    assert!(messages.last().unwrap().content().contains("Restored"));
+                    Vec::new()
+                }
+                _ => panic!("unexpected extra provider request"),
+            };
+            Ok(AssistantMessage {
+                content: if tool_calls.is_empty() {
+                    "Done".into()
+                } else {
+                    String::new()
+                },
+                tool_calls,
+                usage: None,
+                model: None,
+                metadata: Default::default(),
+            })
+        }
+    }
+
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let provider = TrimProvider(requests.clone());
+    let runner = AgentLoop::new(
+        provider,
+        ToolRegistry::new().with_context_trimming(true),
+        AgentLoopConfig::default(),
+    );
+    let mut history = vec![AgentMessage::User {
+        content: "Fix the build".into(),
+    }];
+    history.extend(runner.run_turn(&history).await.unwrap().new_messages);
+    assert_eq!(requests.load(Ordering::Relaxed), 3);
+    assert!(history[2].content().contains("STALE_LOG"));
+    assert!(!history[2].content().contains("[Tool output #3]"));
+    let home = tempfile::tempdir().unwrap();
+    let store = agent_rs::session::SessionStore::with_root(home.path().to_path_buf());
+    let session = agent_rs::session::Session::new("trim-test".into(), history);
+    store.save(&session).unwrap();
+    let mut history = store.load(Some("trim-test")).unwrap().messages;
+    history.push(AgentMessage::User {
+        content: "Check the original log".into(),
+    });
+    runner.run_turn(&history).await.unwrap();
+    assert_eq!(requests.load(Ordering::Relaxed), 5);
 }

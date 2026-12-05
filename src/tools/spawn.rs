@@ -189,11 +189,8 @@ async fn spawn_one(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if observed {
-        command.env(ACTIVITY_ENV, "1");
-    } else {
-        command.env_remove(ACTIVITY_ENV);
-    }
+    // Identify both kinds of child runs; only observed children emit live events.
+    command.env(ACTIVITY_ENV, if observed { "1" } else { "0" });
     set_process_group(&mut command);
 
     if fast && parse_model_id(&raw_model).provider == "openai" {

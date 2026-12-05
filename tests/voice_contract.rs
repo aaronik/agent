@@ -240,6 +240,7 @@ fn realtime_screenshot_tool_output_includes_image_item() {
         content: "Screenshot".into(),
         elapsed_ms: None,
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: vec![ImageAttachment {
             media_type: "image/png".into(),
             data: "aGVsbG8=".into(),
@@ -439,6 +440,7 @@ fn realtime_reconnect_restores_prior_chat_messages_and_tool_context() {
             content: "blue\n".to_string(),
             elapsed_ms: None,
             subagent_usages: Vec::new(),
+            context_edit: None,
             images: Vec::new(),
         }),
     ]);
@@ -493,6 +495,7 @@ fn realtime_history_replays_oversized_tool_call_ids_with_distinct_matching_alias
                 content: format!("output for {id}"),
                 elapsed_ms: None,
                 subagent_usages: Vec::new(),
+                context_edit: None,
                 images: Vec::new(),
             })
         }));

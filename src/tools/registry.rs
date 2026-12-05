@@ -3,6 +3,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::time::Instant;
 
+use crate::agent::context_edit::{ManageToolOutputArgs, TOOL_NAME as CONTEXT_TOOL};
 use crate::agent::{CancellationToken, ImageAttachment, ToolResult, ToolStatus};
 use crate::tools::anonymous_browser_session::{
     PlaywrightBrowserSessionArgs, playwright_browser_session,
@@ -133,6 +134,23 @@ impl ToolRegistry {
         ));
         self.monitor = Some(monitor);
         self
+    }
+
+    pub fn with_context_trimming(mut self, enabled: bool) -> Self {
+        self.definitions.retain(|tool| tool.name != CONTEXT_TOOL);
+        if enabled {
+            self.definitions.push(definition::<ManageToolOutputArgs>(
+                CONTEXT_TOOL,
+                "Proactively trim large stale results. On your next real tool action, batch trims for older outputs you've used in the same response. Prioritize the largest: noisy logs, superseded reads, and search snapshots when moving on from a search results page. Keep nothing if the facts are already captured; otherwise keep only essential exact excerpts, such as URLs or passages to cite. Leave evidence intact while still verifying it. Target the [Tool output #N] header and use restore if needed. If ready to answer, answer directly; never take a standalone turn just to trim. The saved transcript never changes.",
+            ));
+        }
+        self
+    }
+
+    pub(crate) fn context_trimming(&self) -> bool {
+        self.definitions
+            .iter()
+            .any(|tool| tool.name == CONTEXT_TOOL)
     }
 
     pub fn definitions(&self) -> &[ToolDefinition] {
@@ -330,6 +348,7 @@ fn tool_result(
         content,
         elapsed_ms: Some(duration_ms(started)),
         subagent_usages,
+        context_edit: None,
         images: Vec::new(),
     }
 }

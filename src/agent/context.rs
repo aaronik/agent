@@ -7,9 +7,16 @@ pub fn count_tokens(messages: &[AgentMessage], model: &str) -> usize {
         .collect::<Vec<_>>()
         .join("\n");
 
+    count_text_tokens(&text, model)
+}
+
+pub(crate) fn count_text_tokens(text: &str, model: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
     tiktoken_rs::bpe_for_model(model)
-        .map(|bpe| bpe.encode_ordinary(&text).len())
-        .unwrap_or_else(|_| approximate_tokens(&text))
+        .map(|bpe| bpe.encode_ordinary(text).len())
+        .unwrap_or_else(|_| approximate_tokens(text))
 }
 
 fn message_to_text(message: &AgentMessage) -> String {

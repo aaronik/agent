@@ -21,8 +21,10 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use crate::agent::context_edit;
 use crate::agent::{AgentLoop, AgentLoopConfig, AgentMessage, CancellationToken, SubagentUsage};
 use crate::display::TerminalDisplay;
+use crate::display::terminal::{ToolOutputContext, ToolOutputUpdate};
 use crate::memory::load_all_agents_memory_with_files;
 use crate::pricing::{format_model_prices, refresh_pricing_cache};
 use crate::providers::configuration::build_provider_with_fast_mode;
@@ -161,6 +163,12 @@ pub struct Args {
         help = "Request OpenAI Priority processing for text turns (may cost more)"
     )]
     pub fast: bool,
+    #[arg(
+        short = 'e',
+        long,
+        help = "Enable model-directed editing of tool output in text context"
+    )]
+    pub trim_context: bool,
     #[arg(short = 't', long = "talk", help = "Start a realtime voice session")]
     pub talk: bool,
     #[arg(
@@ -265,7 +273,8 @@ async fn run_with_args_and_prefill(
         return run_command_mode(&args).await;
     }
 
-    let child_activity = ChildActivity(std::env::var(ACTIVITY_ENV).as_deref() == Ok("1"));
+    let child_activity_mode = std::env::var(ACTIVITY_ENV);
+    let child_activity = ChildActivity(child_activity_mode.as_deref() == Ok("1"));
     let store = SessionStore::new()?;
     let display = Arc::new(TerminalDisplay::new());
     let mut monitors = SessionMonitors::new();
@@ -277,6 +286,7 @@ async fn run_with_args_and_prefill(
     let mut allow_git_writes = session.allow_git_writes || args.allow_git;
     session.allow_git_writes = allow_git_writes;
     session.fast |= args.fast;
+    session.trim_context |= args.trim_context;
     let mut model_name = effective_model_name(
         args.model
             .as_deref()
@@ -284,7 +294,7 @@ async fn run_with_args_and_prefill(
             .or_else(|| session.saved_model()),
     );
     session.model = Some(model_name.clone());
-    if args.resume.is_some() || args.allow_git || args.fast {
+    if args.resume.is_some() || args.allow_git || args.fast || args.trim_context {
         store.save(&session)?;
     }
     print_agent_header(&model_name, session.fast);
@@ -512,7 +522,7 @@ async fn run_with_args_and_prefill(
                 &model_name,
                 allow_git_writes,
                 args.no_subagent,
-                session.fast,
+                (session.fast, session.trim_context),
                 monitor_enabled.then(|| monitors.manager.clone()),
                 (&display, &live_subagent_usages),
             )?);
@@ -605,7 +615,22 @@ async fn run_with_args_and_prefill(
                                         .clear();
                                 }
                                 child_activity.emit("Waiting for model");
-                                display.render_tool_result(result);
+                                let observed = observed_messages.borrow();
+                                let index = session.messages.len() + observed.len();
+                                let context = tool_output_context(
+                                    result,
+                                    index,
+                                    session.trim_context,
+                                    &model_name,
+                                    |target| {
+                                        if target < session.messages.len() {
+                                            session.messages.get(target)
+                                        } else {
+                                            observed.get(target - session.messages.len())
+                                        }
+                                    },
+                                );
+                                display.render_tool_result_with_context(result, context);
                             }
                             display.render_new_message(message);
                         }
@@ -691,6 +716,14 @@ async fn run_with_args_and_prefill(
             record_name_result(&mut session, &store, name, &display)?;
         }
         finish_conversation_title(&mut title_task, &mut session, &store, &display).await?;
+
+        if args.single && !matches!(child_activity_mode.as_deref(), Ok("0" | "1")) {
+            // Report settled usage, including billed partial responses, once the
+            // live footer is gone and any title usage has been accounted for.
+            let footer =
+                format_text_footer(&session, &session.messages, &model_name, allow_git_writes);
+            println!("{}", TerminalDisplay::format_standalone_footer(&footer));
+        }
 
         match result {
             Ok(result) => {
@@ -915,6 +948,7 @@ async fn run_command_mode(args: &Args) -> Result<(), Box<dyn Error>> {
             update_pricing: false,
             single: true,
             fast: args.fast,
+            trim_context: args.trim_context,
             talk: false,
             wake_word: None,
             command: false,
@@ -1773,9 +1807,34 @@ fn print_agent_header(model_name: &str, fast: bool) {
     }
 }
 
+fn tool_output_context<'a>(
+    result: &'a crate::agent::ToolResult,
+    index: usize,
+    trimming: bool,
+    model: &'a str,
+    lookup: impl FnOnce(usize) -> Option<&'a AgentMessage>,
+) -> ToolOutputContext<'a> {
+    let update = context_edit::edit_target(index, result).and_then(|target| match lookup(target) {
+        Some(AgentMessage::Tool(original)) if context_edit::eligible(original) => {
+            Some(ToolOutputUpdate {
+                number: target + 1,
+                original,
+                kept: result.context_edit.as_ref()?.kept_text.as_deref(),
+                model,
+            })
+        }
+        _ => None,
+    });
+    ToolOutputContext {
+        number: (trimming && context_edit::eligible(result)).then_some(index + 1),
+        update,
+    }
+}
+
 fn replay_session(session: &Session, display: &TerminalDisplay) {
     let mut tool_calls = std::collections::HashMap::new();
-    for message in &session.messages {
+    let model = session.saved_model().unwrap_or("unknown");
+    for (index, message) in session.messages.iter().enumerate() {
         display.render_new_message(message);
         match message {
             AgentMessage::Assistant(assistant) => {
@@ -1785,9 +1844,17 @@ fn replay_session(session: &Session, display: &TerminalDisplay) {
             }
             AgentMessage::Tool(result) => {
                 let call = tool_calls.remove(&result.tool_call_id);
+                let context =
+                    tool_output_context(result, index, session.trim_context, model, |target| {
+                        session.messages.get(target)
+                    });
                 print!(
                     "{}",
-                    display.format_tool_result_for_call(result, call.as_ref())
+                    display.format_tool_result_for_call_with_context(
+                        result,
+                        call.as_ref(),
+                        context
+                    )
                 );
             }
             _ => {}
@@ -1933,6 +2000,18 @@ async fn handle_slash_command(
                 println!("{}", fast_mode_status(model_name, session.fast));
             }
         }
+        "/trim-context" => {
+            if !rest.is_empty() {
+                println!("Usage: /trim-context");
+                return Ok(SlashCommandResult::Unchanged);
+            }
+            session.trim_context = !session.trim_context;
+            store.save(session)?;
+            println!(
+                "Context trimming: {}",
+                if session.trim_context { "on" } else { "off" }
+            );
+        }
         "/session" => {
             println!("{}", fast_mode_status(model_name, session.fast));
             println!(
@@ -1985,6 +2064,7 @@ async fn handle_slash_command(
         }
         "/clear" | "/new" => {
             let fast = session.fast;
+            let trim_context = session.trim_context;
             let (new_session, loaded_agents_files) = load_or_create_session_with_files(
                 &Args {
                     new: true,
@@ -1993,6 +2073,7 @@ async fn handle_slash_command(
                     query: Vec::new(),
                     single: args.single,
                     fast,
+                    trim_context,
                     model: args.model.clone(),
                     list_models: false,
                     update_pricing: false,
@@ -2010,6 +2091,7 @@ async fn handle_slash_command(
             *session = new_session;
             session.allow_git_writes = *allow_git_writes;
             session.fast = fast;
+            session.trim_context = trim_context;
             session.model = Some(model_name.to_string());
             store.save(session)?;
             println!("cleared");
@@ -2250,8 +2332,9 @@ fn format_text_footer_with_live_usage(
     if !live_usages.is_empty() {
         extra_usages.to_mut().extend_from_slice(live_usages);
     }
+    let working = crate::agent::context_edit::working_messages(messages, session.trim_context);
     let mut line = format_cost_and_context_line_with_all_usages(
-        messages,
+        &working,
         model_name,
         allow_git_writes,
         &session.name_usages,
@@ -2259,6 +2342,9 @@ fn format_text_footer_with_live_usage(
     );
     if session.fast && parse_model_id(model_name).provider == "openai" {
         line.push_str("   fast:on");
+    }
+    if session.trim_context {
+        line.push_str("   trim:on");
     }
     line
 }
@@ -2275,7 +2361,7 @@ fn format_session_info(session: &Session, model_name: &str, allow_git_writes: bo
 }
 
 fn slash_help(store: &SessionStore) -> Result<String, Box<dyn Error>> {
-    let mut help = "Available commands:\n  /allow-git\n      Toggle git commands that modify repositories for this session.\n  /clear, /new\n      Clear the UI and start a new conversation/session.\n  /compact [focus]\n      Summarize older turns into compact working context.\n  /fast\n      Toggle OpenAI Priority processing for this text session.\n  /find <query>\n      Search saved conversation histories.\n  /help\n      Show this help.\n  /models [<model_id>]\n      List models with cached token prices or switch the active model.\n  /monitors\n      Show active background monitors.\n  /name [<two words>]\n      Generate a two-word name or set it explicitly.\n  /pricing refresh\n      Download and cache LiteLLM pricing data.\n  /resume [latest|<session_id>]\n      Resume a saved conversation/session.\n  /session\n      Show information about the current session.\n\nSkills:\n  /<skill-name> [arguments]\n      Invoke a skill from .agent/skills or ~/.agent/skills.\n  Create ~/.agent/skills/<name>/SKILL.md (user) or .agent/skills/<name>/SKILL.md (project).\n  The agent can create these files with its file tools too.\n\n"
+    let mut help = "Available commands:\n  /allow-git\n      Toggle git commands that modify repositories for this session.\n  /clear, /new\n      Clear the UI and start a new conversation/session.\n  /compact [focus]\n      Summarize older turns into compact working context.\n  /fast\n      Toggle OpenAI Priority processing for this text session.\n  /find <query>\n      Search saved conversation histories.\n  /help\n      Show this help.\n  /models [<model_id>]\n      List models with cached token prices or switch the active model.\n  /monitors\n      Show active background monitors.\n  /name [<two words>]\n      Generate a two-word name or set it explicitly.\n  /pricing refresh\n      Download and cache LiteLLM pricing data.\n  /resume [latest|<session_id>]\n      Resume a saved conversation/session.\n  /session\n      Show information about the current session.\n  /trim-context\n      Toggle model-directed trimming of large text tool results.\n\nSkills:\n  /<skill-name> [arguments]\n      Invoke a skill from .agent/skills or ~/.agent/skills.\n  Create ~/.agent/skills/<name>/SKILL.md (user) or .agent/skills/<name>/SKILL.md (project).\n  The agent can create these files with its file tools too.\n\n"
         .to_string();
     let project_dir = std::env::current_dir()?;
     for skill in crate::skills::discover(store.root(), &project_dir)? {
@@ -2299,11 +2385,13 @@ fn build_loop_runner(
     model_name: &str,
     allow_git_writes: bool,
     no_subagent: bool,
-    fast: bool,
+    (fast, trim_context): (bool, bool),
     monitor: Option<MonitorManager>,
     (display, live_subagent_usages): (&Arc<TerminalDisplay>, &Arc<Mutex<Vec<SubagentUsage>>>),
 ) -> Result<AgentLoop<Box<dyn Provider>>, Box<dyn Error>> {
-    let mut tools = build_tool_registry(allow_git_writes, !no_subagent).with_spawn_fast_mode(fast);
+    let mut tools = build_tool_registry(allow_git_writes, !no_subagent)
+        .with_spawn_fast_mode(fast)
+        .with_context_trimming(trim_context);
     if !no_subagent && display.live_enabled() && std::io::stdout().is_terminal() {
         let display = Arc::clone(display);
         let usages = Arc::clone(live_subagent_usages);
@@ -2385,6 +2473,7 @@ fn prompt_completion_candidates(store: &SessionStore) -> Vec<String> {
         "/pricing refresh".to_string(),
         "/resume latest".to_string(),
         "/session".to_string(),
+        "/trim-context".to_string(),
     ];
     candidates.extend(
         model_completion_values(store, &[])
@@ -2421,6 +2510,7 @@ fn completion_candidates_in_dir(
         "/pricing refresh".to_string(),
         "/resume".to_string(),
         "/session".to_string(),
+        "/trim-context".to_string(),
     ];
 
     candidates.extend(

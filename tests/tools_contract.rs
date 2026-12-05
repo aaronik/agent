@@ -1419,3 +1419,31 @@ async fn shell_timeout_kills_descendants_after_shell_exits_with_open_pipes() {
     tokio::time::sleep(Duration::from_millis(850)).await;
     assert!(!marker.exists(), "timed-out descendant was left running");
 }
+
+#[test]
+fn opt_in_trim_tool_prompts_batched_trimming_without_growing_description() {
+    let registry = ToolRegistry::new().with_context_trimming(true);
+    let trim = registry
+        .definitions()
+        .iter()
+        .find(|definition| definition.name == "manage_tool_output")
+        .unwrap();
+    let guidance = trim
+        .description
+        .split_once(" Include an `intent` argument")
+        .unwrap()
+        .0;
+    assert_eq!(guidance.len(), 604);
+    for cue in [
+        "Proactively trim large stale results",
+        "next real tool action",
+        "in the same response",
+        "Prioritize the largest",
+        "moving on from a search results page",
+        "Keep nothing if the facts are already captured",
+        "still verifying",
+        "never take a standalone turn just to trim",
+    ] {
+        assert!(guidance.contains(cue), "missing trim cue: {cue}");
+    }
+}

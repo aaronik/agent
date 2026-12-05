@@ -28,6 +28,9 @@ Run the mocked offline vertical slice:
 cargo run -- --model mock --single "run echo hi"
 ```
 
+`-s` / `--single` prints the final session cost after a text turn, including
+tool rounds and any prior turns if you resumed a session.
+
 Run with OpenAI:
 
 ```sh
@@ -48,6 +51,18 @@ LiteLLM rates. If the provider doesn't report a tier for a Fast request or a
 needed Fast rate is missing, the footer marks that portion `unknown`.
 Spawned OpenAI text agents inherit Fast mode when it is enabled in the parent
 session. The toggle doesn't apply to Ollama, realtime voice, or background titles.
+
+Use `-e` or `--trim-context` to enable model-directed tool-output trimming for a
+text session, or toggle it with `/trim-context`. The setting is saved and shown
+as `trim:on` in the footer. When enabled, large text tool results get numbered
+headers. The model can keep exact excerpts after it has used a result and can
+request the original again if needed. It can send a trim and its next tool call
+in the same response, so batching needs no additional provider request. The
+original tool result stays in the saved transcript. Turning the mode off sends
+the untrimmed history again. The mode is off by default. Each trim has its
+own compact tool panel, showing which output changed, line counts, and
+estimated output tokens saved. Links open the kept and discarded text without
+printing either in the panel.
 
 Run with Ollama (using a vision-capable model):
 

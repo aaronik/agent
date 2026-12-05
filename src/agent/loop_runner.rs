@@ -1,3 +1,4 @@
+use crate::agent::context_edit;
 use crate::agent::{
     AgentMessage, AgentTurnResult, AssistantMessage, CancellationToken, ProviderEvent, ToolCall,
 };
@@ -124,6 +125,7 @@ where
         let mut messages = starting_messages.to_vec();
         let mut new_messages = Vec::new();
         let mut usage = None;
+        let context_trimming = self.tools.context_trimming();
         // A system message cannot fix a persistently rejected HTTP request.
         // Keep one recovery attempt, but never spend the tool-turn budget on it.
         let mut request_recovery_attempted = false;
@@ -131,6 +133,8 @@ where
         for _ in 0..self.config.max_turns {
             check_cancelled(cancellation_token)?;
             drain_steering(steering, &mut messages, &mut new_messages, &mut on_message);
+            let visible_len = messages.len();
+            let working_messages = context_edit::working_messages(&messages, context_trimming);
             let mut events = Vec::new();
             let mut transport_attempts = 0;
             let provider_result = loop {
@@ -141,7 +145,7 @@ where
                 };
                 let result = tokio::select! {
                     result = self.provider.stream_events(
-                        &messages,
+                        &working_messages,
                         self.tools.definitions(),
                         &mut receive_event,
                     ) => result,
@@ -165,6 +169,7 @@ where
                 }
                 break result;
             };
+            drop(working_messages);
             let events = match provider_result {
                 Ok(()) => events,
                 Err(ProviderError::Incomplete {
@@ -226,16 +231,20 @@ where
             for call in tool_calls {
                 check_cancelled(cancellation_token)?;
                 on_tool_start(&call);
-                let result = tokio::select! {
-                    result = self
-                        .tools
-                        .execute_cancellable(
-                            call.id.clone(),
-                            &call.name,
-                            call.arguments.clone(),
-                            cancellation_token,
-                        ) => result,
-                    _ = cancellation_token.cancelled() => return Err(ProviderError::Cancelled),
+                let result = if context_trimming && call.name == context_edit::TOOL_NAME {
+                    context_edit::manage(call, &messages, visible_len)
+                } else {
+                    tokio::select! {
+                        result = self
+                            .tools
+                            .execute_cancellable(
+                                call.id.clone(),
+                                &call.name,
+                                call.arguments.clone(),
+                                cancellation_token,
+                            ) => result,
+                        _ = cancellation_token.cancelled() => return Err(ProviderError::Cancelled),
+                    }
                 };
                 check_cancelled(cancellation_token)?;
                 let tool_message = AgentMessage::Tool(result);

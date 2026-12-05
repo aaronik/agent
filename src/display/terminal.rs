@@ -35,6 +35,19 @@ struct ActiveToolCall {
     triggered_at: String,
 }
 
+#[derive(Default)]
+pub(crate) struct ToolOutputContext<'a> {
+    pub number: Option<usize>,
+    pub update: Option<ToolOutputUpdate<'a>>,
+}
+
+pub(crate) struct ToolOutputUpdate<'a> {
+    pub number: usize,
+    pub original: &'a ToolResult,
+    pub kept: Option<&'a str>,
+    pub model: &'a str,
+}
+
 #[derive(Debug)]
 pub struct TerminalDisplay {
     live_enabled: bool,
@@ -239,13 +252,21 @@ impl TerminalDisplay {
     }
 
     pub fn render_tool_result(&self, result: &ToolResult) {
+        self.render_tool_result_with_context(result, ToolOutputContext::default());
+    }
+
+    pub(crate) fn render_tool_result_with_context(
+        &self,
+        result: &ToolResult,
+        context: ToolOutputContext<'_>,
+    ) {
         // Hold call state through rendering, always before the renderer lock.
         // Starts/results cannot interleave their state and display updates.
         let Ok(mut calls) = self.active_calls.lock() else {
             return;
         };
         let active = calls.remove(&result.tool_call_id);
-        let rendered = self.format_tool_result_with_call(result, active.as_ref());
+        let rendered = self.format_tool_result_with_call(result, active.as_ref(), context);
         self.output_with(&rendered, |renderer| {
             renderer.tool_result(&result.tool_call_id, &rendered)
         });
@@ -290,7 +311,7 @@ impl TerminalDisplay {
     }
 
     pub fn format_tool_result(&self, result: &ToolResult) -> String {
-        self.format_tool_result_with_call(result, None)
+        self.format_tool_result_with_call(result, None, ToolOutputContext::default())
     }
 
     pub fn format_tool_result_for_call(
@@ -298,19 +319,32 @@ impl TerminalDisplay {
         result: &ToolResult,
         call: Option<&ToolCall>,
     ) -> String {
+        self.format_tool_result_for_call_with_context(result, call, ToolOutputContext::default())
+    }
+
+    pub(crate) fn format_tool_result_for_call_with_context(
+        &self,
+        result: &ToolResult,
+        call: Option<&ToolCall>,
+        context: ToolOutputContext<'_>,
+    ) -> String {
         let active_call = call.map(|call| ActiveToolCall {
             call: call.clone(),
             triggered_at: String::new(),
         });
-        self.format_tool_result_with_call(result, active_call.as_ref())
+        self.format_tool_result_with_call(result, active_call.as_ref(), context)
     }
 
     fn format_tool_result_with_call(
         &self,
         result: &ToolResult,
         call: Option<&ActiveToolCall>,
+        context: ToolOutputContext<'_>,
     ) -> String {
-        if result.name == "communicate" {
+        if let Some(update) = context.update {
+            return format_context_update(result, call, update);
+        }
+        if result.name == "communicate" && context.number.is_none() {
             let elapsed = result
                 .elapsed_ms
                 .map(|elapsed_ms| format!(" ({})", format_elapsed(elapsed_ms)))
@@ -333,6 +367,9 @@ impl TerminalDisplay {
         let mut body = call
             .map(|active| tool_call_body(&active.call, true))
             .unwrap_or_default();
+        if let Some(number) = context.number {
+            body.push(styled(DIM, &format!("Tool output #{number}")));
+        }
         let result_content = sanitize_terminal_text(&remove_shell_exit_code_marker(
             &result.name,
             &result.content,
@@ -366,6 +403,111 @@ impl TerminalDisplay {
         }
         format_panel(&title, &body)
     }
+}
+
+fn format_context_update(
+    result: &ToolResult,
+    call: Option<&ActiveToolCall>,
+    update: ToolOutputUpdate<'_>,
+) -> String {
+    let title = tool_result_title(
+        &result.name,
+        visual_status(result.status.clone(), None),
+        result.elapsed_ms,
+        call.filter(|call| !call.triggered_at.is_empty())
+            .map(|call| call.triggered_at.as_str()),
+    );
+    let mut body = vec![format!(
+        "Tool output #{} · {}",
+        update.number,
+        sanitize_terminal_text(&update.original.name)
+    )];
+    if let Some(kept) = update.kept {
+        let saved =
+            crate::agent::context::count_text_tokens(&update.original.content, update.model)
+                .saturating_sub(crate::agent::context::count_text_tokens(kept, update.model));
+        body.push(format!(
+            "{} lines · Context saved: ~{saved} tokens",
+            tool_output_counts(update.original, Some(kept))
+        ));
+        let mut links = Vec::new();
+        if !kept.is_empty()
+            && let Ok(link) = full_text_link(kept, "View kept")
+        {
+            links.push(link);
+        }
+        let discarded = discarded_output(&update.original.content, kept);
+        if !discarded.is_empty()
+            && let Ok(link) = full_text_link(&discarded, "View discarded")
+        {
+            links.push(link);
+        }
+        if !links.is_empty() {
+            body.push(links.join(" · "));
+        }
+    } else {
+        body.push("Original restored to context".into());
+    }
+    format_panel(&title, &body)
+}
+
+fn discarded_output(original: &str, kept: &str) -> String {
+    // Excerpts are exact substrings, but no offsets were recorded. Remove the
+    // first unused occurrence of each excerpt and keep the remaining spans in order.
+    let mut ranges = Vec::<std::ops::Range<usize>>::new();
+    for excerpt in kept
+        .split(crate::agent::context_edit::EXCERPT_SEPARATOR)
+        .filter(|text| !text.is_empty())
+    {
+        if let Some(range) = original
+            .match_indices(excerpt)
+            .map(|(start, text)| start..start + text.len())
+            .find(|range| {
+                ranges
+                    .iter()
+                    .all(|used| used.end <= range.start || range.end <= used.start)
+            })
+        {
+            ranges.push(range);
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut from = 0;
+    let mut discarded = String::new();
+    for range in ranges {
+        discarded.push_str(&original[from..range.start]);
+        from = range.end;
+    }
+    discarded.push_str(&original[from..]);
+    discarded
+}
+
+fn tool_output_counts(original: &ToolResult, kept: Option<&str>) -> String {
+    // Browser snapshots are single-line JSON. Measure the page text, not the
+    // JSON envelope or duplicated link metadata.
+    let page_lines = (original.name == "browser")
+        .then(|| serde_json::from_str::<serde_json::Value>(&original.content).ok())
+        .flatten()
+        .and_then(|snapshot| Some(snapshot.get("text")?.as_str()?.lines().count()))
+        .filter(|&lines| lines > 0);
+    let total = page_lines.unwrap_or_else(|| original.content.lines().count());
+    let kept = kept.map_or(total, |kept| {
+        // The harness inserts an ellipsis between excerpts; it is not a retained line.
+        kept.split(crate::agent::context_edit::EXCERPT_SEPARATOR)
+            .map(|excerpt| {
+                // Exact excerpts copied from the JSON text can contain escaped newlines.
+                if page_lines.is_some()
+                    && excerpt.contains(r"\n")
+                    && let Ok(decoded) = serde_json::from_str::<String>(&format!("\"{excerpt}\""))
+                {
+                    return decoded.lines().count();
+                }
+                excerpt.lines().count()
+            })
+            .sum::<usize>()
+            .min(total)
+    });
+    format!("Kept {kept} / Discarded {}", total - kept)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,6 +582,9 @@ fn format_args_lines(call: &ToolCall, link_full_text: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for (key, value) in args {
         let field = (call.name.as_str(), key.as_str());
+        if field == (crate::agent::context_edit::TOOL_NAME, "keep") {
+            continue;
+        }
         let raw = value.as_str();
         if matches!(
             field,
@@ -1090,4 +1235,59 @@ fn highlight_read_file(content: &str) -> Option<String> {
     out.push('\n');
     out.push_str(&highlight_with_syntax_set(body, syntax, &syntax_set)?);
     Some(out)
+}
+
+#[cfg(test)]
+mod context_count_tests {
+    use super::*;
+
+    #[test]
+    fn discarded_link_uses_the_remaining_original_text() {
+        let keep = ["keep", "later", "keep"].join(crate::agent::context_edit::EXCERPT_SEPARATOR);
+        assert_eq!(
+            discarded_output("αkeep middle keep βlater!", &keep),
+            "α middle  β!"
+        );
+        assert_eq!(discarded_output("original\n", ""), "original\n");
+    }
+
+    #[test]
+    fn browser_trim_counts_page_text_not_the_json_envelope() {
+        let result = ToolResult {
+            tool_call_id: "snapshot".into(),
+            name: "browser".into(),
+            status: ToolStatus::Success,
+            content: serde_json::json!({
+                "url": "https://example.com/",
+                "text": "Title\nUseful fact\nAnother fact\nNavigation\nFooter\n",
+                "links": [{"href": "https://example.com/", "text": "Home"}]
+            })
+            .to_string(),
+            elapsed_ms: None,
+            subagent_usages: Vec::new(),
+            context_edit: None,
+            images: Vec::new(),
+        };
+        assert_eq!(
+            tool_output_counts(&result, Some("Useful fact")),
+            "Kept 1 / Discarded 4"
+        );
+        assert_eq!(
+            tool_output_counts(&result, Some(r"Useful fact\nAnother fact")),
+            "Kept 2 / Discarded 3"
+        );
+        assert_eq!(
+            tool_output_counts(&result, Some("")),
+            "Kept 0 / Discarded 5"
+        );
+        assert_eq!(tool_output_counts(&result, None), "Kept 5 / Discarded 0");
+        let shell = ToolResult {
+            name: "run_shell_command".into(),
+            ..result
+        };
+        assert_eq!(
+            tool_output_counts(&shell, Some("Useful fact")),
+            "Kept 1 / Discarded 0"
+        );
+    }
 }

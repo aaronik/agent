@@ -3120,3 +3120,161 @@ async fn incomplete_responses_save_billed_usage_once_without_running_partial_too
             .stdout(predicates::str::contains("Cost: $0.0180"));
     }
 }
+
+#[test]
+fn context_trimming_restores_on_startup_resume_and_can_be_toggled_off() {
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_root(home.path().join(".agent"));
+    agent_command()
+        .env("HOME", home.path())
+        .args(["--model", "mock", "--single", "-e", "run echo hi"])
+        .assert()
+        .success();
+    let session = store.load(None).unwrap();
+    assert!(session.trim_context);
+    let resume = || {
+        let mut cmd = agent_command();
+        cmd.env("HOME", home.path())
+            .args(["--single", "--resume", &session.session_id]);
+        cmd
+    };
+    resume()
+        .arg("/session")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("trim:on"));
+    resume()
+        .arg("/trim-context")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Context trimming: off"));
+    assert!(!store.load(Some(&session.session_id)).unwrap().trim_context);
+}
+
+#[test]
+fn replay_shows_compact_trim_panels_and_preserves_context_accounting() {
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_root(home.path().join(".agent"));
+    let mut session: agent_rs::session::Session = serde_json::from_value(json!({
+        "schema_version": 1,
+        "session_id": "context-display-test",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "model": "mock",
+        "trim_context": true,
+        "messages": [
+            {"role": "tool", "name": "run_shell_command", "status": "success", "tool_call_id": "log",
+             "content": format!("original log\n{}error: missing semicolon\n", "discarded noise\n".repeat(80))},
+            {"role": "tool", "name": "manage_tool_output", "status": "success", "tool_call_id": "edit",
+             "content": "Trimmed tool output #1 in working context.",
+             "context_edit": {"messages_back": 1, "kept_text": "error: missing semicolon"}},
+            {"role": "assistant", "content": "", "usage": {"input_tokens": 10, "output_tokens": 2, "raw": {"total_cost": 0.0123}}}
+        ]
+    })).unwrap();
+    store.save(&session).unwrap();
+    let run = |query| {
+        agent_command()
+            .env("HOME", home.path())
+            .args(["--single", "--resume", "context-display-test", query])
+            .assert()
+            .success()
+    };
+    let trimmed = run("/session").stdout(
+        predicates::str::contains("Kept 1 / Discarded 81 lines")
+            .and(predicates::str::contains("Context saved: ~"))
+            .and(predicates::str::contains("View kept"))
+            .and(predicates::str::contains("View discarded"))
+            .and(predicates::str::contains("Tool output #1"))
+            .and(predicates::str::contains("manage_tool_output"))
+            .and(predicates::str::contains("error: missing semicolon").not()),
+    );
+    let update = |action: &str, messages_back, kept_text| {
+        serde_json::from_value(json!({
+            "role": "tool", "name": "manage_tool_output", "status": "success",
+            "tool_call_id": action, "content": action,
+            "context_edit": {"messages_back": messages_back, "kept_text": kept_text}
+        }))
+        .unwrap()
+    };
+    session.messages.push(update("drop", 3, json!("")));
+    store.save(&session).unwrap();
+    run("/session").stdout(predicates::str::contains("Kept 0 / Discarded 82"));
+    session
+        .messages
+        .push(update("restore", 4, serde_json::Value::Null));
+    store.save(&session).unwrap();
+    run("/session").stdout(predicates::str::contains("Original restored to context"));
+    session.messages.truncate(3);
+    store.save(&session).unwrap();
+    run("/trim-context");
+    let untrimmed =
+        run("/session").stdout(predicates::str::contains("Kept 1 / Discarded 81 lines"));
+    let used = |run: &assert_cmd::assert::Assert| {
+        let output = String::from_utf8_lossy(&run.get_output().stdout);
+        assert!(output.contains("Cost: $0.0123"), "{output}");
+        output
+            .split_once(" C/")
+            .unwrap()
+            .1
+            .split_once(" I/")
+            .unwrap()
+            .0
+            .replace(',', "")
+            .parse::<usize>()
+            .unwrap()
+    };
+    assert!(used(&trimmed) < used(&untrimmed));
+}
+
+#[tokio::test]
+async fn single_run_prints_final_cost_after_answer_including_tool_rounds() {
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    for (response, priority) in [
+        (
+            json!({"output": [{"type": "function_call", "name": "run_shell_command",
+            "call_id": "cost-check", "arguments": "{\"cmd\":\"echo checked\"}"}],
+            "usage": {"input_tokens": 10, "output_tokens": 2, "total_cost": 0.0123}}),
+            2,
+        ),
+        (
+            json!({"output_text": "Final answer", "usage": {
+            "input_tokens": 20, "output_tokens": 3, "total_cost": 0.0042}}),
+            1,
+        ),
+    ] {
+        let event = json!({"type": "response.completed", "response": response});
+        let mut mock = Mock::given(method("POST")).and(path("/responses"));
+        if priority == 1 {
+            mock = mock.and(wiremock::matchers::body_string_contains(
+                "function_call_output",
+            ));
+        }
+        mock.respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {event}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .with_priority(priority)
+        .expect(1)
+        .mount(&server)
+        .await;
+    }
+    let output = agent_command()
+        .env("HOME", home.path())
+        .env("OPENAI_API_KEY", "test-key")
+        .env("AGENT_BASE_URL", server.uri())
+        .args(["--model", "openai:test", "-s", "-e", "Run the check"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output).unwrap();
+    let (answer, footer) = stdout.split_once("Cost: ").expect("final cost footer");
+    assert!(answer.contains("Final answer"), "{stdout}");
+    assert!(
+        footer.starts_with("$0.0165") && footer.contains("trim:on"),
+        "{stdout}"
+    );
+    assert_eq!(stdout.matches("Cost: ").count(), 1);
+}

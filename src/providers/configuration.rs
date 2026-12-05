@@ -455,6 +455,7 @@ mod pricing_tests {
                 content: String::new(),
                 elapsed_ms: None,
                 subagent_usages: vec![subagent("openai:worker-alias", 1)],
+                context_edit: None,
                 images: Vec::new(),
             }),
         ];

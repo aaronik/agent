@@ -1,3 +1,3 @@
 # TODO
 
-* Add checklist / TODO capability for longer running tasks
+* Are monitors invisible to me? Maybe they can be shown in the footer.

@@ -595,6 +595,7 @@ fn tool_panels_render_without_raw_tool_call_json() {
         content: "hi\n".to_string(),
         elapsed_ms: None,
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: Vec::new(),
     });
 
@@ -622,6 +623,7 @@ fn long_tool_output_has_short_preview_and_clickable_complete_file() {
         content: content.clone(),
         elapsed_ms: None,
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: Vec::new(),
     });
     assert!(rendered.contains("line 1"));
@@ -654,6 +656,7 @@ fn write_file_summarizes_contents_in_running_and_completed_panels() {
         name: call.name.clone(),
         status: ToolStatus::Success,
         content: format!("Success\n\nDiff:\n{}", "+payload line\n".repeat(100)),
+        context_edit: None,
         images: Vec::new(),
         elapsed_ms: None,
         subagent_usages: Vec::new(),
@@ -692,6 +695,7 @@ fn short_tool_output_has_no_file_link() {
         content: "line 1\nline 2".into(),
         elapsed_ms: None,
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: Vec::new(),
     });
     assert!(!rendered.contains("\x1b]8;;"));
@@ -732,6 +736,7 @@ fn long_shell_commands_and_browser_scripts_have_compact_previews_and_links() {
                 content: "done".into(),
                 elapsed_ms: None,
                 subagent_usages: Vec::new(),
+                context_edit: None,
                 images: Vec::new(),
             };
             let start = display.format_tool_start(&call);
@@ -765,6 +770,7 @@ fn search_replace_summarizes_both_payloads_and_keeps_the_linked_diff() {
         content: diff.into(),
         elapsed_ms: None,
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: Vec::new(),
     };
     let done = display.format_tool_result_for_call(&result, Some(&call));
@@ -785,6 +791,7 @@ fn long_communicate_messages_keep_progress_style_and_link_to_full_text() {
         content: content.clone(),
         elapsed_ms: Some(12),
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: Vec::new(),
     });
     assert!(rendered.contains("first\nsecond"));
@@ -804,6 +811,7 @@ fn communicate_renders_as_progress_text() {
         content: "working".to_string(),
         elapsed_ms: Some(12),
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: Vec::new(),
     });
 
@@ -837,6 +845,7 @@ fn tool_result_panel_shows_elapsed_time() {
         content: "ok".to_string(),
         elapsed_ms: Some(1_234),
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: Vec::new(),
     });
 
@@ -861,6 +870,7 @@ fn diff_panels_render_with_diff_ansi() {
         content: "Successfully replaced 1 occurrence(s)\n\nDiff:\n--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n".to_string(),
         elapsed_ms: None,
                 subagent_usages: Vec::new(),
+                context_edit: None,
                 images: Vec::new(),
     });
 
@@ -889,6 +899,7 @@ fn read_file_content_with_exit_code_text_still_renders_success() {
             .to_string(),
         elapsed_ms: Some(0),
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: Vec::new(),
     });
 
@@ -922,6 +933,7 @@ fn shell_command_exit_code_marker_still_renders_error() {
         content: "boom\n(exit code: 7)".to_string(),
         elapsed_ms: None,
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: Vec::new(),
     });
 
@@ -1067,6 +1079,7 @@ fn tool_results_are_append_only_and_do_not_silently_drop_lines() {
         content: content.clone(),
         elapsed_ms: None,
         subagent_usages: Vec::new(),
+        context_edit: None,
         images: Vec::new(),
     });
     assert!(!rendered.contains("\x1b[1A"));
@@ -1236,6 +1249,7 @@ fn running_tools_are_transient_even_across_output_and_footer_growth() {
             content: "RESULT-MARKER".into(),
             elapsed_ms: Some(123),
             subagent_usages: vec![],
+            context_edit: None,
             images: Vec::new(),
         },
         Some(&call),
