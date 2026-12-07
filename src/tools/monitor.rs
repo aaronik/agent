@@ -80,6 +80,11 @@ struct MonitorTask {
 }
 
 impl MonitorManager {
+    /// The number of checks still polling, excluding queued wake-up events.
+    pub fn active_count(&self) -> usize {
+        self.tasks.lock().map_or(0, |tasks| tasks.len())
+    }
+
     /// A snapshot of the checks that are still polling in this process.
     pub fn list(&self) -> String {
         let Ok(tasks) = self.tasks.lock() else {

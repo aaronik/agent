@@ -392,7 +392,7 @@ async fn run_with_args_and_prefill(
                         &model_name,
                         allow_git_writes,
                         prompt_prefill.take().as_deref(),
-                        monitors.wake_signal(),
+                        &monitors,
                     )
                     .await
                 };
@@ -527,8 +527,14 @@ async fn run_with_args_and_prefill(
                 (&display, &live_subagent_usages),
             )?);
         }
-        let status_line =
-            format_text_footer(&session, &session.messages, &model_name, allow_git_writes);
+        let displayed_monitor_count = Cell::new(monitors.manager.active_count());
+        let status_line = format_text_footer(
+            &session,
+            &session.messages,
+            &model_name,
+            allow_git_writes,
+            displayed_monitor_count.get(),
+        );
         display.render_turn_submitted(&status_line);
         let cancellation_token = CancellationToken::new();
         let (steering_tx, steering_rx) = std::sync::mpsc::channel();
@@ -548,14 +554,17 @@ async fn run_with_args_and_prefill(
             let usages = live_subagent_usages.lock().expect("subagent usage lock");
             let mut messages = session.messages.clone();
             messages.extend(observed_messages.borrow().iter().cloned());
+            let monitor_count = monitors.manager.active_count();
             display.update_working_footer(&format_text_footer_with_live_usage(
                 &session,
                 &messages,
                 &model_name,
                 allow_git_writes,
+                monitor_count,
                 &usages,
             ));
             displayed_usage_count.set(usages.len());
+            displayed_monitor_count.set(monitor_count);
         };
         let streamed_assistant = Arc::new(std::sync::Mutex::new(AssistantStreamBuffer::default()));
         let persistence_error = RefCell::new(None);
@@ -663,7 +672,9 @@ async fn run_with_args_and_prefill(
                 tokio::select! {
                 result = &mut turn => break result,
                 _ = tick.tick(), if animate => {
-                    if live_subagent_usages.lock().expect("subagent usage lock").len() != displayed_usage_count.get() {
+                    if monitors.manager.active_count() != displayed_monitor_count.get()
+                        || live_subagent_usages.lock().expect("subagent usage lock").len() != displayed_usage_count.get()
+                    {
                         update_footer();
                     }
                     frame += 1;
@@ -720,8 +731,13 @@ async fn run_with_args_and_prefill(
         if args.single && !matches!(child_activity_mode.as_deref(), Ok("0" | "1")) {
             // Report settled usage, including billed partial responses, once the
             // live footer is gone and any title usage has been accounted for.
-            let footer =
-                format_text_footer(&session, &session.messages, &model_name, allow_git_writes);
+            let footer = format_text_footer(
+                &session,
+                &session.messages,
+                &model_name,
+                allow_git_writes,
+                0,
+            );
             println!("{}", TerminalDisplay::format_standalone_footer(&footer));
         }
 
@@ -1877,7 +1893,7 @@ async fn prompt_for_input(
     model_name: &str,
     allow_git_writes: bool,
     prefill: Option<&str>,
-    wake_signal: Arc<AtomicBool>,
+    monitors: &SessionMonitors,
 ) -> Result<PromptInput, Box<dyn Error>> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(
@@ -1899,7 +1915,7 @@ async fn prompt_for_input(
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     ));
     let mut line_editor = Reedline::create()
-        .with_break_signal(wake_signal)
+        .with_break_signal(monitors.wake_signal())
         .use_bracketed_paste(true)
         .with_history(history)
         .with_completer(completer)
@@ -1922,6 +1938,7 @@ async fn prompt_for_input(
             &session.messages,
             model_name,
             allow_git_writes,
+            monitors.manager.active_count(),
         ))
     );
     seed_line_editor_prefill(&mut line_editor, prefill);
@@ -2016,7 +2033,12 @@ async fn handle_slash_command(
             println!("{}", fast_mode_status(model_name, session.fast));
             println!(
                 "{}",
-                format_session_info(session, model_name, *allow_git_writes)
+                format_session_info(
+                    session,
+                    model_name,
+                    *allow_git_writes,
+                    monitors.manager.active_count()
+                )
             );
         }
         "/compact" => {
@@ -2317,8 +2339,16 @@ fn format_text_footer(
     messages: &[AgentMessage],
     model_name: &str,
     allow_git_writes: bool,
+    monitor_count: usize,
 ) -> String {
-    format_text_footer_with_live_usage(session, messages, model_name, allow_git_writes, &[])
+    format_text_footer_with_live_usage(
+        session,
+        messages,
+        model_name,
+        allow_git_writes,
+        monitor_count,
+        &[],
+    )
 }
 
 fn format_text_footer_with_live_usage(
@@ -2326,6 +2356,7 @@ fn format_text_footer_with_live_usage(
     messages: &[AgentMessage],
     model_name: &str,
     allow_git_writes: bool,
+    monitor_count: usize,
     live_usages: &[SubagentUsage],
 ) -> String {
     let mut extra_usages = std::borrow::Cow::Borrowed(session.compacted_usages.as_slice());
@@ -2346,17 +2377,31 @@ fn format_text_footer_with_live_usage(
     if session.trim_context {
         line.push_str("   trim:on");
     }
+    if monitor_count > 0 {
+        line.push_str(&format!("   monitors:{monitor_count}"));
+    }
     line
 }
 
-fn format_session_info(session: &Session, model_name: &str, allow_git_writes: bool) -> String {
+fn format_session_info(
+    session: &Session,
+    model_name: &str,
+    allow_git_writes: bool,
+    monitor_count: usize,
+) -> String {
     format!(
         "Session ID: {}\nCreated: {}\nUpdated: {}\nMessages: {}\n{}",
         session.session_id,
         session.created_at.to_rfc3339(),
         session.updated_at.to_rfc3339(),
         session.messages.len(),
-        format_text_footer(session, &session.messages, model_name, allow_git_writes,),
+        format_text_footer(
+            session,
+            &session.messages,
+            model_name,
+            allow_git_writes,
+            monitor_count
+        ),
     )
 }
 
@@ -3109,6 +3154,26 @@ mod tests {
         .await
         .unwrap();
         assert!(!allow_git_writes);
+    }
+
+    #[tokio::test]
+    async fn session_status_shows_active_monitor_count_after_mode_badges() {
+        let mut session = Session::new("test-session".to_string(), Vec::new());
+        session.fast = true;
+        session.trim_context = true;
+        let monitors = SessionMonitors::new();
+        let status = || {
+            format_session_info(
+                &session,
+                "openai:gpt-test",
+                true,
+                monitors.manager.active_count(),
+            )
+        };
+        assert!(!status().contains("monitors:"));
+        start_test_monitor(&monitors.manager, "false", "first check");
+        start_test_monitor(&monitors.manager, "false", "second check");
+        assert!(status().ends_with("git:allowed   fast:on   trim:on   monitors:2"));
     }
 
     fn start_test_monitor(monitors: &MonitorManager, cmd: &str, message: &str) {

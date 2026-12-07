@@ -2477,7 +2477,7 @@ async fn monitor_wakes_once_and_can_be_stopped() {
     use agent_rs::tools::monitor::MonitorManager;
     use std::sync::{Arc, atomic::AtomicBool};
     let (manager, mut events) = MonitorManager::new(Arc::new(AtomicBool::new(false)));
-    let registry = ToolRegistry::new().with_monitor(manager);
+    let registry = ToolRegistry::new().with_monitor(manager.clone());
     let start = registry.execute("start".into(), "monitor", json!({
         "intent": "wait for success", "action": "start", "cmd": "echo ready", "interval_seconds": 1, "message": "check done"
     })).await;
@@ -2486,6 +2486,7 @@ async fn monitor_wakes_once_and_can_be_stopped() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(manager.active_count(), 0);
     assert!(event.content.contains("check done"));
     assert!(event.content.contains("ready"));
     let serialized = serde_json::to_value(AgentMessage::Monitor {
@@ -2591,10 +2592,12 @@ async fn monitor_listing_shows_active_check_and_removes_stopped_check() {
     use std::sync::{Arc, atomic::AtomicBool};
     let (manager, _events) = MonitorManager::new(Arc::new(AtomicBool::new(false)));
     let registry = ToolRegistry::new().with_monitor(manager.clone());
+    assert_eq!(manager.active_count(), 0);
     let started = registry.execute("start".into(), "monitor", json!({
         "intent": "wait for build", "action": "start", "cmd": "exit 1", "interval_seconds": 7, "message": "build finished"
     })).await;
     let id = started.content.split_whitespace().last().unwrap();
+    assert_eq!(manager.active_count(), 1);
     let listing = manager.list();
     assert!(listing.contains(id), "{listing}");
     assert!(listing.contains("exit 1"), "{listing}");
@@ -2608,6 +2611,7 @@ async fn monitor_listing_shows_active_check_and_removes_stopped_check() {
         )
         .await;
     assert_eq!(manager.list(), "No active monitors.");
+    assert_eq!(manager.active_count(), 0);
 }
 
 #[test]

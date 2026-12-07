@@ -908,6 +908,21 @@ fn fit_footer_status(status: &str, width: usize) -> String {
                 };
                 return format!("{prefix}   {badges}");
             }
+            if badges
+                .rsplit("   ")
+                .next()
+                .is_some_and(|badge| badge.starts_with("monitors:"))
+            {
+                // If even cost plus badges won't fit, favor the active checks.
+                let mut remaining = badges;
+                while remaining.width() > width {
+                    let Some((_, rest)) = remaining.split_once("   ") else {
+                        break;
+                    };
+                    remaining = rest;
+                }
+                return truncate_to_width(remaining, width);
+            }
         }
     }
     truncate_to_width(status, width)

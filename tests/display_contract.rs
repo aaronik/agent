@@ -962,6 +962,26 @@ fn live_footer_keeps_trailing_mode_badges_when_details_are_clipped() {
 }
 
 #[test]
+fn live_footer_keeps_active_monitors_visible_on_narrow_terminals() {
+    for width in [80, 40, 24] {
+        let mut terminal = vt100::Parser::new(12, width, 100);
+        let mut live = LiveRenderer::new(width, 12);
+        feed(&mut terminal, live.start("Cost: $0.0093   Context 99% (1,000 C/1,234 I/1,050,000 T)   Model: openai:gpt-6.2-sol   git:allowed   fast:on   monitors:2"));
+        let visible = terminal.screen().contents();
+        assert!(
+            visible.lines().any(|line| line.ends_with("monitors:2")),
+            "{width} columns: {visible}"
+        );
+        if width >= 40 {
+            assert!(
+                visible.contains("git:allowed   fast:on   monitors:2"),
+                "{visible}"
+            );
+        }
+    }
+}
+
+#[test]
 fn live_output_preserves_scrollback_and_cleans_up_the_footer() {
     let mut terminal = vt100::Parser::new(12, 40, 1000);
     let mut live = LiveRenderer::new(40, 12);
