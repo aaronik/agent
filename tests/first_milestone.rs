@@ -1028,6 +1028,45 @@ fn command_buffer_flag_is_available_in_help() {
 }
 
 #[test]
+fn shell_completion_scripts_expose_cli_options_without_creating_a_session() {
+    let home = tempfile::tempdir().expect("temp home");
+    for (flag, shell, registration) in [
+        ("--generate-completions", "zsh", "#compdef agent"),
+        ("-g", "bash", "complete "),
+        ("-g", "fish", "complete -c agent"),
+    ] {
+        agent_command()
+            .env("HOME", home.path())
+            .args([flag, shell])
+            .assert()
+            .success()
+            .stderr(predicates::str::is_empty())
+            .stdout(
+                predicates::str::contains(registration)
+                    .and(predicates::str::contains("generate-completions"))
+                    .and(predicates::str::contains("allow-git"))
+                    .and(predicates::str::contains("resume")),
+            );
+    }
+    assert!(!home.path().join(".agent").exists());
+}
+
+#[test]
+fn shell_completion_flag_is_in_help_and_rejects_unknown_shells() {
+    agent_command()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("-g, --generate-completions"));
+    agent_command()
+        .args(["--generate-completions", "not-a-shell"])
+        .assert()
+        .failure()
+        .stdout(predicates::str::is_empty())
+        .stderr(predicates::str::contains("invalid value 'not-a-shell'"));
+}
+
+#[test]
 fn no_completion_sound_flag_is_available_in_help() {
     let mut cmd = agent_command();
     cmd.env_remove("OPENAI_API_KEY")

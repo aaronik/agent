@@ -22,6 +22,22 @@ cargo clippy -- -D warnings
 cargo test
 ```
 
+### Shell tab completion
+
+With `agent` on your `PATH`, load completions for your shell:
+
+- **zsh** (after `compinit`): `source <(agent --generate-completions zsh)`
+- **Bash**: `eval "$(agent --generate-completions bash)"`
+- **Fish**: `agent --generate-completions fish | source`
+
+Try typing `agent --res` and pressing Tab to complete `--resume`. Put the
+matching line in your shell's startup file to enable it in future terminals.
+If you’re developing from this repo, use `cargo run -- -g zsh` (or the shell
+of your choice) to generate the script; completion is registered for `agent`,
+not `cargo run`.
+
+### Running the agent
+
 Run the mocked offline vertical slice:
 
 ```sh

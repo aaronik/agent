@@ -1,5 +1,6 @@
 use base64::Engine;
-use clap::Parser;
+use clap::{CommandFactory, Parser, ValueHint};
+use clap_complete::{Generator, Shell};
 use crossterm::event::{
     self, Event, KeyCode as CrosstermKeyCode, KeyEventKind, KeyModifiers as CrosstermKeyModifiers,
 };
@@ -198,6 +199,7 @@ pub struct Args {
         short = 'i',
         long = "image",
         value_name = "PATH",
+        value_hint = ValueHint::FilePath,
         action = clap::ArgAction::Append,
         help = "Attach an image to the initial text message (repeatable)"
     )]
@@ -208,7 +210,14 @@ pub struct Args {
     pub no_completion_sound: bool,
     #[arg(long, help = "Disable spawning subagents for this run")]
     pub no_subagent: bool,
-    #[arg(help = "Initial user message")]
+    #[arg(
+        short = 'g',
+        long,
+        value_name = "SHELL",
+        help = "Print a shell completion script and exit"
+    )]
+    pub generate_completions: Option<Shell>,
+    #[arg(help = "Initial user message", value_hint = ValueHint::Other)]
     pub query: Vec<String>,
 }
 
@@ -252,6 +261,12 @@ async fn run_with_args_and_prefill(
     args: Args,
     mut prompt_prefill: Option<String>,
 ) -> Result<(), Box<dyn Error>> {
+    if let Some(shell) = args.generate_completions {
+        let mut command = Args::command().bin_name("agent");
+        command.build();
+        shell.try_generate(&command, &mut std::io::stdout().lock())?;
+        return Ok(());
+    }
     validate_args(&args)?;
 
     if args.update_pricing {
@@ -974,6 +989,7 @@ async fn run_command_mode(args: &Args) -> Result<(), Box<dyn Error>> {
             allow_git: args.allow_git,
             no_completion_sound: args.no_completion_sound,
             no_subagent: false,
+            generate_completions: None,
             query: Vec::new(),
         },
         &store,
@@ -1592,6 +1608,7 @@ fn capture_piped_prompt_prefill(args: &Args) -> Result<Option<String>, Box<dyn E
         || args.talk
         || args.list_models
         || args.update_pricing
+        || args.generate_completions.is_some()
     {
         return Ok(None);
     }
@@ -2105,6 +2122,7 @@ async fn handle_slash_command(
                     allow_git: *allow_git_writes,
                     no_completion_sound: args.no_completion_sound,
                     no_subagent: args.no_subagent,
+                    generate_completions: None,
                 },
                 store,
             )?;
