@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Agent Live Tabs",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "description": "Controls only tabs opened by Agent in your existing Chrome window.",
-  "permissions": ["tabs", "tabGroups", "scripting", "alarms", "storage"],
+  "permissions": ["tabs", "tabGroups", "scripting", "debugger", "alarms", "storage"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js" },
   "action": { "default_popup": "popup.html" }

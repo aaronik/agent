@@ -719,6 +719,43 @@ async fn browser_rejects_missing_tab_ids_before_connecting() {
     assert_eq!(result.status, agent_rs::agent::ToolStatus::Error);
     assert!(result.content.contains("tab_id is required"));
 
+    for action in ["devtools_start", "network", "console", "devtools_stop"] {
+        let result = registry
+            .execute(
+                "inspection".into(),
+                "browser",
+                json!({"intent": "test DevTools tab validation", "action": action}),
+            )
+            .await;
+        assert_eq!(result.status, agent_rs::agent::ToolStatus::Error);
+        assert!(
+            result.content.contains("tab_id is required"),
+            "{action}: {result:?}"
+        );
+    }
+
+    for (mut params, expected) in [
+        (
+            json!({"action":"network","tab_id":1,"network_body":"response"}),
+            "request_id is required",
+        ),
+        (
+            json!({"action":"network","tab_id":1,"request_id":"x","network_body":"invalid"}),
+            "network_body must be",
+        ),
+        (
+            json!({"action":"console","tab_id":1,"request_id":"x"}),
+            "only valid for network",
+        ),
+    ] {
+        params["intent"] = json!("test network argument validation");
+        let result = registry
+            .execute("inspection".into(), "browser", params)
+            .await;
+        assert_eq!(result.status, agent_rs::agent::ToolStatus::Error);
+        assert!(result.content.contains(expected), "{result:?}");
+    }
+
     for old_name in ["chrome_tab", "browser_control"] {
         let result = registry
             .execute(

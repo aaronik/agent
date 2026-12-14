@@ -35,7 +35,7 @@ struct Lease {
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct BrowserArgs {
-    /// One of: status, open, navigate, snapshot, screenshot, click, type, scroll, close.
+    /// One of: status, open, navigate, snapshot, screenshot, click, type, scroll, close, devtools_start, network, console, devtools_stop.
     pub action: String,
     /// Tab ID returned by open. Required for all tab actions except status and open.
     #[serde(default)]
@@ -55,6 +55,12 @@ pub struct BrowserArgs {
     /// Vertical scroll distance in pixels (default 600).
     #[serde(default)]
     pub pixels: Option<i64>,
+    /// For network: select a captured request ID to inspect its detail and redirect hops.
+    #[serde(default)]
+    pub request_id: Option<String>,
+    /// For network with request_id: request returns method, URL, content types, status, and a redacted URL-encoded form body; response returns a response body preview. Use only when needed.
+    #[serde(default)]
+    pub network_body: Option<String>,
 }
 
 pub async fn browser(args: BrowserArgs) -> Result<String, String> {
@@ -62,20 +68,36 @@ pub async fn browser(args: BrowserArgs) -> Result<String, String> {
     if let Err(err) = BRIDGE.get_or_init(|| start_bridge().map_err(|e| e.to_string())) {
         return Err(err.clone());
     }
-    let reply = request_host(serde_json::to_value(args).map_err(|e| e.to_string())?).await?;
+    let reply = request_host(serde_json::to_value(&args).map_err(|e| e.to_string())?).await?;
+    browser_reply(&args, reply)
+}
+
+fn browser_reply(args: &BrowserArgs, reply: Value) -> Result<String, String> {
     if let Some(error) = reply.get("error").and_then(Value::as_str) {
-        Err(error.to_string())
-    } else {
-        Ok(reply
-            .get("result")
-            .map_or_else(|| reply.to_string(), Value::to_string))
+        return Err(error.to_string());
     }
+    if args.action == "network"
+        && let Some(request_id) = args.request_id.as_deref()
+    {
+        let result = &reply["result"];
+        if result["request_id"].as_str() != Some(request_id)
+            || args.network_body.as_deref().is_some_and(|kind| {
+                result["body"]["kind"].as_str() != Some(kind)
+                    || (kind == "request" && !result["body"]["status"].is_string())
+            })
+        {
+            return Err("Chrome did not return the requested network detail; the extension may be out of date. Reload Agent Live Tabs in chrome://extensions (version 0.2.1 or later), then recapture the request and use its new request_id.".into());
+        }
+    }
+    Ok(reply
+        .get("result")
+        .map_or_else(|| reply.to_string(), Value::to_string))
 }
 
 fn validate(args: &BrowserArgs) -> Result<(), String> {
     match args.action.as_str() {
         "status" | "open" | "navigate" | "snapshot" | "screenshot" | "click" | "type"
-        | "scroll" | "close" => {}
+        | "scroll" | "close" | "devtools_start" | "network" | "console" | "devtools_stop" => {}
         _ => return Err("unknown browser action".into()),
     }
     if !matches!(args.action.as_str(), "status" | "open") && args.tab_id.is_none() {
@@ -93,6 +115,22 @@ fn validate(args: &BrowserArgs) -> Result<(), String> {
     }
     if args.action == "type" && args.text.is_none() {
         return Err("text is required".into());
+    }
+    if args.action != "network" && (args.request_id.is_some() || args.network_body.is_some()) {
+        return Err("request_id and network_body are only valid for network".into());
+    }
+    if let Some(id) = args.request_id.as_deref()
+        && (id.trim().is_empty() || id.len() > 1000)
+    {
+        return Err("request_id must be nonempty and at most 1000 bytes".into());
+    }
+    if let Some(body) = args.network_body.as_deref() {
+        if !matches!(body, "request" | "response") {
+            return Err("network_body must be request or response".into());
+        }
+        if args.request_id.is_none() {
+            return Err("request_id is required for network_body".into());
+        }
     }
     Ok(())
 }
@@ -357,7 +395,10 @@ async fn serve_agent(
                 .await;
             continue;
         }
-        if request["action"] == "open" {
+        if matches!(
+            request["action"].as_str(),
+            Some("open" | "devtools_start" | "network" | "console" | "devtools_stop")
+        ) {
             request["owner"] = Value::String(owner.clone());
         }
         let reply = match dispatch(&connection, request).await {
@@ -773,6 +814,29 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[test]
+    fn scoped_network_reply_never_accepts_an_old_extension_summary() {
+        let args: BrowserArgs = serde_json::from_value(json!({
+            "action":"network", "tab_id":42, "request_id":"94345.359", "network_body":"request"
+        }))
+        .unwrap();
+        let summary = json!({"result":{"tab_id":42,"entries":[],"dropped":0}});
+        let error = browser_reply(&args, summary).unwrap_err();
+        assert!(error.contains("Reload Agent Live Tabs"), "{error}");
+        assert!(error.contains("recapture"), "{error}");
+        let scoped = json!({"result":{"tab_id":42,"request_id":"94345.359","body":{
+            "kind":"request","status":"unavailable","text":null
+        }}});
+        assert_eq!(
+            browser_reply(&args, scoped.clone()).unwrap(),
+            scoped["result"].to_string()
+        );
+        assert_eq!(
+            browser_reply(&args, json!({"error":"Network request ID not found"})).unwrap_err(),
+            "Network request ID not found"
+        );
+    }
+
     #[tokio::test]
     async fn agent_disconnect_notifies_extension_to_close_only_its_tabs() {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -841,6 +905,38 @@ mod tests {
             .await
             .unwrap();
         agent.next().await.unwrap().unwrap();
+        for action in ["devtools_start", "network", "console", "devtools_stop"] {
+            let mut input = json!({"action":action,"tab_id":42,"owner":"spoofed"});
+            if action == "network" {
+                input["request_id"] = json!("94345.359");
+                input["network_body"] = json!("request");
+            }
+            let args: BrowserArgs = serde_json::from_value(input).unwrap();
+            assert!(validate(&args).is_ok());
+            let mut request = serde_json::to_value(args).unwrap();
+            request["owner"] = json!("spoofed");
+            agent
+                .send(Message::Text(request.to_string().into()))
+                .await
+                .unwrap();
+            let frame = extension.next().await.unwrap().unwrap();
+            let inspection: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(inspection["action"], action);
+            assert_eq!(inspection["owner"], owner);
+            if action == "network" {
+                assert_eq!(inspection["request_id"], "94345.359");
+                assert_eq!(inspection["network_body"], "request");
+            }
+
+            extension
+                .send(Message::Text(
+                    json!({"result":{"tab_id":42}}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            agent.next().await.unwrap().unwrap();
+        }
+
         agent
             .send(Message::Text(json!({"release":true}).to_string().into()))
             .await
@@ -1136,6 +1232,8 @@ mod tests {
             text: None,
             pixels: None,
             focus: None,
+            request_id: None,
+            network_body: None,
         };
         assert!(validate(&args).is_err());
         args.url = Some("https://example.org".into());
