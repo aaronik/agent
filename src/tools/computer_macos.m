@@ -358,6 +358,7 @@ static NSDictionary *inspect(AgentComputer *computer, AXUIElementRef app, id roo
             }
         }
     }
+    id title = attribute(element(root), kAXTitleAttribute);
     id current = menuBar ? attribute(app, kAXMenuBarAttribute) : focusedWindow(app);
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (front.processIdentifier != pid || !sameElement(current, root)) return fail(@"foreground app or window changed during inspection");
@@ -369,7 +370,8 @@ static NSDictionary *inspect(AgentComputer *computer, AXUIElementRef app, id roo
     computer.inspection = NSUUID.UUID.UUIDString;
     computer.controls = controls;
     return @{@"inspection": computer.inspection, @"frontmost_app": appInfo(front),
-             @"scope": menuBar ? @"menu_bar" : @"window", @"title": label(attribute(element(root), kAXTitleAttribute)),
+             @"scope": menuBar ? @"menu_bar" : @"window", @"title": label(title),
+             @"title_truncated": (([title isKindOfClass:NSString.class] && [title length] > 100) ? @YES : @NO),
              @"controls": rows, @"truncated": ((truncated || cursor < queue.count) ? @YES : @NO)};
 }
 
@@ -503,6 +505,13 @@ static NSDictionary *run(AgentComputer *computer, NSDictionary *args, CancelChec
         return openApp(args[@"bundle_id"], cancelled, context);
     }
     if ([action isEqualToString:@"screenshot"]) return screenshot(computer, pid, [args[@"grid"] isEqual:@YES], cancelled, context);
+    bool waitProbe = [action isEqualToString:@"wait_probe"];
+    if (waitProbe) {
+        clearSnapshots(computer);
+        if (![front.bundleIdentifier isEqual:args[@"bundle_id"]]) {
+            return @{@"frontmost_app": front ? appInfo(front) : NSNull.null, @"reason": @"different_foreground_app"};
+        }
+    }
     if (!trusted) return fail(@"Accessibility permission is required; enable it in System Settings → Privacy & Security, then restart the terminal if prompted");
     if ([action isEqual:@"click"] || [action isEqual:@"scroll"] || [action isEqual:@"drag"]) {
         bool sameScope = pid > 0 && computer.framePID == pid && builtInDisplay() == computer.display
@@ -532,6 +541,10 @@ static NSDictionary *run(AgentComputer *computer, NSDictionary *args, CancelChec
     AXUIElementRef app = element(appObject);
     if (app) AXUIElementSetMessagingTimeout(app, 0.3f);
     id window = app ? focusedWindow(app) : nil;
+    if (waitProbe) {
+        if (!window) return @{@"frontmost_app": appInfo(front), @"reason": @"no_accessible_focused_window"};
+        return inspect(computer, app, window, pid, false, false, cancelled, context);
+    }
     if ([action isEqualToString:@"inspect"]) {
         bool menu = [args[@"menu_bar"] isEqual:@YES];
         id root = menu ? attribute(app, kAXMenuBarAttribute) : window;

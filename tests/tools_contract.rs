@@ -1519,6 +1519,7 @@ async fn computer_is_opt_in_and_rejects_invalid_desktop_calls() {
         "label",
         "control",
         "inspection",
+        "wait_for",
     ] {
         assert!(tool.parameters["properties"][field].is_object(), "{field}");
     }
@@ -1544,6 +1545,10 @@ async fn computer_is_opt_in_and_rejects_invalid_desktop_calls() {
 
     for input in [
         json!({"action":"status", "grid":true}),
+        json!({"action":"inspect", "wait_for":{"bundle_id":"com.apple.finder", "window_title":"Desktop"}}),
+        json!({"action":"key", "bundle_id":"com.apple.finder", "key":"escape", "wait_for":{"bundle_id":"com.apple.finder"}}),
+        json!({"action":"key", "bundle_id":"com.apple.finder", "key":"escape", "wait_for":{"bundle_id":"com.apple.finder", "identifier":"cancel", "timeout_ms":10001}}),
+        json!({"action":"key", "bundle_id":"com.apple.finder", "key":"escape", "wait_for":{"bundle_id":"com.apple.finder", "role":"AXButton"}}),
         json!({"action":"screenshot", "grid":"true"}),
         json!({"action":"click", "x":1, "y":2}),
         json!({"action":"click", "x":-1, "y":2, "frame":"test"}),

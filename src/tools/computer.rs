@@ -1,5 +1,6 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -68,6 +69,116 @@ pub(super) struct ComputerArgs {
     key: Option<String>,
     /// Optional shortcut modifiers: cmd, shift, alt, ctrl.
     modifiers: Option<Vec<Modifier>>,
+    /// After input or open_app, wait for a condition in the expected foreground app's focused window.
+    wait_for: Option<WaitFor>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WaitFor {
+    /// Expected foreground app. Never inspect a different app's window.
+    bundle_id: String,
+    /// Exact, untruncated focused window title. May be combined with a control condition.
+    window_title: Option<String>,
+    /// Exact AXIdentifier of a control to observe, not press.
+    identifier: Option<String>,
+    /// Exact AX role; use together with label instead of identifier.
+    role: Option<String>,
+    /// Exact, untruncated AX label; use together with role.
+    label: Option<String>,
+    /// With a control selector, also require its reported enabled state to equal this value.
+    enabled: Option<bool>,
+    /// Observation time budget in milliseconds, 1–10000. Default: 2500.
+    #[schemars(range(min = 1, max = 10000))]
+    timeout_ms: Option<u32>,
+}
+
+impl WaitFor {
+    fn validate(&self) -> Result<(), &'static str> {
+        if !valid_bundle(&self.bundle_id) {
+            return Err("wait_for requires a valid expected foreground bundle_id");
+        }
+        if self
+            .timeout_ms
+            .is_some_and(|ms| !(1..=10_000).contains(&ms))
+        {
+            return Err("wait_for timeout_ms must be between 1 and 10000");
+        }
+        let valid = |s: &str| !s.trim().is_empty() && !s.contains('\0');
+        let control = match (&self.identifier, &self.role, &self.label) {
+            (None, None, None) => false,
+            (Some(id), None, None) if valid(id) => true,
+            (None, Some(role), Some(label)) if valid(role) && valid(label) => true,
+            _ => return Err("wait_for control requires either identifier or role + label"),
+        };
+        if self.window_title.as_deref().is_some_and(|s| !valid(s))
+            || (!control && (self.enabled.is_some() || self.window_title.is_none()))
+        {
+            return Err(
+                "wait_for needs an exact window_title or a control selector; enabled requires a selector",
+            );
+        }
+        Ok(())
+    }
+
+    fn matches(&self, state: &Value) -> bool {
+        if state["frontmost_app"]["bundle_id"] != self.bundle_id || state["scope"] != "window" {
+            return false;
+        }
+        if let Some(title) = &self.window_title
+            && (state["title_truncated"] == true || state["title"] != *title)
+        {
+            return false;
+        }
+        if self.identifier.is_none() && self.role.is_none() {
+            return true;
+        }
+        state["controls"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                let selected = match &self.identifier {
+                    Some(id) => row["identifier"] == *id,
+                    None => {
+                        row["role"].as_str() == self.role.as_deref()
+                            && row["label"].as_str() == self.label.as_deref()
+                            && row["label_truncated"] != true
+                    }
+                };
+                selected && self.enabled.is_none_or(|enabled| row["enabled"] == enabled)
+            })
+        })
+    }
+}
+
+fn observe_after(
+    mut reply: Value,
+    wait: &WaitFor,
+    cancel: &CancellationToken,
+    mut probe: impl FnMut() -> Result<Value, String>,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_millis(wait.timeout_ms.unwrap_or(2500).into());
+    let mut state;
+    let status = loop {
+        if cancel.is_cancelled() {
+            return Err("computer call cancelled after input; observe before retrying".into());
+        }
+        state = probe().unwrap_or_else(|error| json!({"observation_error": error}));
+        if cancel.is_cancelled() {
+            return Err("computer call cancelled after input; observe before retrying".into());
+        }
+        if wait.matches(&state) {
+            break "matched";
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break "timed_out";
+        }
+        std::thread::sleep(Duration::from_millis(100).min(remaining));
+        if Instant::now() >= deadline {
+            break "timed_out";
+        }
+    };
+    reply["wait"] = json!({"status":status, "state":state});
+    Ok(reply)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -144,6 +255,15 @@ impl ComputerArgs {
     }
 
     fn validate(&self) -> Result<(), &'static str> {
+        if let Some(wait) = &self.wait_for {
+            if matches!(
+                self.action,
+                Action::Status | Action::Apps | Action::Inspect | Action::Screenshot
+            ) {
+                return Err("wait_for is only supported for input actions and open_app");
+            }
+            wait.validate()?;
+        }
         if self.grid.is_some() && !matches!(self.action, Action::Screenshot) {
             return Err("grid is only supported for screenshot");
         }
@@ -325,7 +445,19 @@ impl Computer {
             if observing || matches!(args.action, Action::OpenApp) {
                 native.observed = Value::Null;
             }
-            let reply = native.execute(&arguments, &cancel)?;
+            if let Some(fields) = arguments.as_object_mut() {
+                fields.remove("wait_for");
+            }
+            let mut reply = native.execute(&arguments, &cancel)?;
+            if let Some(wait) = &args.wait_for {
+                native.observed = Value::Null;
+                let probe = json!({"action":"wait_probe", "bundle_id":wait.bundle_id});
+                reply = observe_after(reply, wait, &cancel, || native.execute(&probe, &cancel))?;
+                let state = &reply["wait"]["state"];
+                if state["inspection"].is_string() {
+                    native.observed = state.clone();
+                }
+            }
             if observing {
                 native.observed = reply.clone();
             }
@@ -342,7 +474,7 @@ impl Computer {
 #[derive(Debug)]
 struct Native {
     handle: std::ptr::NonNull<c_void>,
-    // Only explicit inspections establish scope. Private scans must never rebind it.
+    // Only user-visible inspections establish scope. Private selector scans never rebind it.
     observed: Value,
 }
 
@@ -436,6 +568,78 @@ mod tests {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         serde_json::from_value(input).unwrap()
+    }
+
+    #[test]
+    fn wait_requires_the_expected_window_and_enabled_control() {
+        let wait: WaitFor = serde_json::from_value(json!({"bundle_id":"com.example.App",
+            "window_title":"Open", "role":"AXButton", "label":"Open", "enabled":true}))
+        .unwrap();
+        let mut state = json!({"frontmost_app":{"bundle_id":"com.example.Other"},
+            "scope":"window", "title":"Open", "controls":[{"role":"AXButton","label":"Open"}]});
+        assert!(!wait.matches(&state));
+        state["frontmost_app"]["bundle_id"] = json!("com.example.App");
+        assert!(!wait.matches(&state));
+        state["controls"][0]["enabled"] = json!(true);
+        assert!(wait.matches(&state));
+        state["controls"][0]["label_truncated"] = json!(true);
+        assert!(!wait.matches(&state));
+        state["controls"][0]["label_truncated"] = json!(false);
+        state["title_truncated"] = json!(true);
+        assert!(!wait.matches(&state));
+    }
+
+    #[test]
+    fn wait_returns_the_latest_state_on_timeout_without_replaying_input() {
+        let cancel = CancellationToken::new();
+        let wait: WaitFor = serde_json::from_value(json!({"bundle_id":"com.example.App",
+            "identifier":"confirm", "timeout_ms":1}))
+        .unwrap();
+        let reply = observe_after(json!({"dispatched":true}), &wait, &cancel, || {
+            Ok(
+                json!({"frontmost_app":{"bundle_id":"com.example.App"}, "scope":"window",
+                "title":"Still loading", "inspection":"last", "controls":[]}),
+            )
+        })
+        .unwrap();
+        assert_eq!(reply["dispatched"], true);
+        assert_eq!(reply["wait"]["status"], "timed_out");
+        assert_eq!(reply["wait"]["state"]["inspection"], "last");
+    }
+
+    #[test]
+    fn wait_polls_until_match_and_cancels_before_observing() {
+        let cancel = CancellationToken::new();
+        let wait: WaitFor = serde_json::from_value(json!({"bundle_id":"com.example.App",
+            "window_title":"Ready"}))
+        .unwrap();
+        let mut probes = 0;
+        let reply = observe_after(
+            json!({"action":"key", "dispatched":true}),
+            &wait,
+            &cancel,
+            || {
+                probes += 1;
+                if probes == 1 {
+                    return Err("window changed during inspection".into());
+                }
+                Ok(
+                    json!({"frontmost_app":{"bundle_id":"com.example.App"}, "scope":"window",
+                "title":"Ready", "inspection":"fresh"}),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(probes, 2);
+        assert_eq!(reply["wait"]["status"], "matched");
+        assert_eq!(reply["wait"]["state"]["inspection"], "fresh");
+        cancel.cancel();
+        assert!(
+            observe_after(json!({"dispatched":true}), &wait, &cancel, || {
+                panic!("cancelled wait must not probe");
+            })
+            .is_err()
+        );
     }
 
     #[test]

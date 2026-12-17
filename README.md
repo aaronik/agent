@@ -43,6 +43,14 @@ For repeated actions, `press` accepts `bundle_id` plus an observed AX `identifie
 
 The agent can inspect foreground Accessibility controls or menus, click (including right- and double-click), drag, scroll, type, and press shortcuts. Screenshots are on-demand JPEGs of the **entire built-in display**, at most 1600 pixels on the long edge. Coordinates are pixels from the top-left of the returned image, not macOS display points. Use `screenshot` with `grid: true` for 50-pixel guides and labels every 100 pixels along the edges. The overlay changes only the returned image, not the desktop, image dimensions, or click mapping. For sequences such as selecting a chess piece and clicking its destination, reuse the latest frame for single left clicks as long as the targets stay put. The tool checks foreground process and display geometry, not pixel changes: capture again when input may navigate, open a dialog, or move targets. A new capture, drag, scroll, right-click, double-click, key, type, accessibility press, or app launch invalidates the previous frame. There’s no video stream or external-display fallback. The agent is instructed to wait for explicit confirmation before sending, buying, deleting, or similar actions; the tool cannot determine those effects from arbitrary native UI.
 
+For a predictable result, combine an action with AX verification. For example, in a focused TextEdit window:
+
+```json
+{"action":"key","bundle_id":"com.apple.TextEdit","key":"o","modifiers":["cmd"],"wait_for":{"bundle_id":"com.apple.TextEdit","role":"AXButton","label":"Cancel","timeout_ms":3000},"intent":"Open the file chooser and verify it appears"}
+```
+
+`wait_for` checks the expected app's focused window for an exact `window_title`, a control exposed by AX (`identifier` or `role` + `label`, optionally `enabled`), or both. It returns `wait.status` (`matched` or `timed_out`) and the latest `wait.state`, including an inspection token when available. It checks the resulting state, even if it was already true; it never repeats the input. AX scans are bounded and can omit controls in large trees. An in-progress scan can finish after the wait budget. A timeout is not proof that the input failed.
+
 **Privacy:** The model can see anything visible on the built-in display, including notifications and other apps. Screenshots are saved in the conversation, but only the latest computer screenshot is kept in model context. Close or hide sensitive material before using the feature. The opt-in lasts only for this process and is not passed to subagents.
 
 ## Subagent activity
