@@ -792,7 +792,8 @@ async fn run_with_args_and_prefill(
             }
             Err(
                 error @ (crate::providers::ProviderError::Request(_)
-                | crate::providers::ProviderError::Incomplete { .. }),
+                | crate::providers::ProviderError::Incomplete { .. }
+                | crate::providers::ProviderError::InvalidResponse(_)),
             ) if !args.single => {
                 eprintln!("{error}");
             }

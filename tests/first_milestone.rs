@@ -2379,6 +2379,186 @@ async fn context_limit_error_notifies_user_without_crashing() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn missing_final_message_returns_to_interactive_prompt() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command as StdCommand, Stdio};
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    let partial = json!({"type": "response.output_text.delta", "delta": "Partial answer"});
+    let completed =
+        json!({"type": "response.completed", "response": {"output_text": "Recovered answer"}});
+    for (prompt, event, priority) in [
+        ("recovery-probe-z19", completed, 1),
+        ("truncated-probe-z19", partial, 2),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(body_string_contains(prompt))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!("data: {event}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            ))
+            .with_priority(priority)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_root(home.path().join(".agent"));
+    let mut session = agent_rs::session::Session::new("missing-final".into(), vec![]);
+    session.title = Some("Recovery test".into());
+    store.save(&session).unwrap();
+    let (mut master, mut slave) = (0, 0);
+    let mut size = libc::winsize {
+        ws_row: 24,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty initializes both descriptors using the supplied size.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        },
+        0
+    );
+    // SAFETY: both descriptors were just opened for this test.
+    let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+    let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+    let mut command = StdCommand::new(assert_cmd::cargo::cargo_bin!("agent"));
+    command
+        .env("HOME", home.path())
+        .env("AGENT_NO_LIVE", "0")
+        .env("OPENAI_API_KEY", "local")
+        .env("AGENT_BASE_URL", server.uri())
+        .args([
+            "--model",
+            "openai:test",
+            "--resume",
+            &session.session_id,
+            "--no-completion-sound",
+            "truncated-probe-z19",
+        ])
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    // SAFETY: the child only makes libc calls to attach the test PTY before exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    // SAFETY: master is a live descriptor; nonblocking reads allow a deadline.
+    assert_ne!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+        -1
+    );
+    let mut terminal = vt100::Parser::new(24, 100, 100);
+    let mut output = Vec::new();
+    let mut prompts = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        let mut buf = [0; 4096];
+        let read = master.read(&mut buf).unwrap_or(0);
+        for &byte in &buf[..read] {
+            terminal.process(&[byte]);
+            output.push(byte);
+            if output.ends_with(b"\x1b[6n") {
+                let (row, col) = terminal.screen().cursor_position();
+                write!(master, "\x1b[{};{}R", row + 1, col + 1).unwrap();
+                if output.ends_with(b"\x1b[?2004h\x1b[6n") {
+                    prompts += 1;
+                    match prompts {
+                        1 => master.write_all(b"recovery-probe-z19\r").unwrap(),
+                        2 => master.write_all(b"\x04").unwrap(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if read == 0
+            && let Some(status) = child.try_wait().unwrap()
+        {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let output = String::from_utf8_lossy(&output);
+    assert!(
+        output.contains("provider did not produce a final message"),
+        "{output}"
+    );
+    assert!(status.is_some_and(|status| status.success()), "{output}");
+    assert_eq!(prompts, 2, "{output}");
+    let screen = terminal.screen().contents();
+    assert!(screen.contains("Recovered answer"), "{screen}");
+    let saved = store.load(Some(&session.session_id)).unwrap();
+    let messages = saved
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            agent_rs::agent::AgentMessage::User { content } => Some(content.as_str()),
+            agent_rs::agent::AgentMessage::Assistant(assistant) => Some(assistant.content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        messages,
+        [
+            "truncated-probe-z19",
+            "recovery-probe-z19",
+            "Recovered answer"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn missing_final_message_still_fails_in_single_mode() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw("data: [DONE]\n\n", "text/event-stream"),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir().unwrap();
+    agent_command()
+        .env("HOME", home.path())
+        .env("OPENAI_API_KEY", "local")
+        .env("AGENT_BASE_URL", server.uri())
+        .args(["--model", "openai:test", "--single", "hello"])
+        .timeout(std::time::Duration::from_secs(5))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "provider did not produce a final message",
+        ));
+}
+
+#[tokio::test]
 async fn persistent_provider_rejection_exits_single_turn_with_original_error() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
