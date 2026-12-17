@@ -1,6 +1,8 @@
 pub mod anonymous_browser_session;
 pub mod browser;
 pub mod communicate;
+#[cfg(target_os = "macos")]
+mod computer;
 pub mod fetch;
 pub mod files;
 pub mod image;

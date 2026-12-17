@@ -16,6 +16,7 @@ dependencies = [
  "async-openai",
  "async-trait",
  "base64",
+ "cc",
  "chrono",
  "clap",
  "clap_complete",

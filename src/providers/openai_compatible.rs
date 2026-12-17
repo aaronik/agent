@@ -360,6 +360,7 @@ fn interrupted_tool_output(call: &ToolCall) -> AgentMessage {
 }
 
 fn chat_messages(messages: &[AgentMessage]) -> Vec<Value> {
+    let latest = AgentMessage::latest_desktop_image(messages);
     messages_with_tool_outputs(messages)
         .iter()
         .flat_map(|message| {
@@ -406,10 +407,10 @@ fn chat_messages(messages: &[AgentMessage]) -> Vec<Value> {
             };
             let mut entries = vec![value];
             if let AgentMessage::Tool(result) = message.as_ref()
-                && !result.images.is_empty() {
+                && result.include_images(latest) {
                     entries.push(json!({
                         "role": "user",
-                        "content": std::iter::once(json!({"type":"text", "text":format!("Visual result of browser tool call {}: {}", result.tool_call_id, result.content)}))
+                        "content": std::iter::once(json!({"type":"text", "text":format!("Visual result of {} tool call {}: {}", result.name, result.tool_call_id, result.content)}))
                             .chain(result.images.iter().map(|image| json!({"type":"image_url", "image_url":{"url":image_data_url(image)}})))
                             .collect::<Vec<_>>()
                     }));
@@ -440,6 +441,7 @@ fn chat_tools(tools: &[ToolDefinition]) -> Vec<Value> {
 }
 
 fn responses_input(messages: &[AgentMessage]) -> Vec<Value> {
+    let latest = AgentMessage::latest_desktop_image(messages);
     let mut input = Vec::new();
     for message in messages_with_tool_outputs(messages) {
         match message.as_ref() {
@@ -482,10 +484,10 @@ fn responses_input(messages: &[AgentMessage]) -> Vec<Value> {
                     "call_id": result.tool_call_id,
                     "output": result.content
                 }));
-                if !result.images.is_empty() {
+                if result.include_images(latest) {
                     input.push(json!({
                         "role": "user",
-                        "content": std::iter::once(json!({"type":"input_text", "text":format!("Visual result of browser tool call {}: {}", result.tool_call_id, result.content)}))
+                        "content": std::iter::once(json!({"type":"input_text", "text":format!("Visual result of {} tool call {}: {}", result.name, result.tool_call_id, result.content)}))
                             .chain(result.images.iter().map(|image| json!({"type":"input_image", "image_url":image_data_url(image)})))
                             .collect::<Vec<_>>()
                     }));

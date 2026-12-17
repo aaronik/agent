@@ -1692,6 +1692,92 @@ async fn responses_provider_sends_images_as_input_image_parts() {
 }
 
 #[tokio::test]
+async fn providers_send_only_latest_desktop_image_without_mutating_history() {
+    use agent_rs::agent::{ImageAttachment, ToolResult, ToolStatus};
+    let image = |data: &str| ImageAttachment {
+        media_type: "image/png".into(),
+        data: data.into(),
+    };
+    let mut history = vec![AgentMessage::UserWithImages {
+        content: "user-image".into(),
+        images: vec![image("dXNlcg==")],
+    }];
+    for (id, name, data) in [
+        ("old-frame", "computer", "b2xk"),
+        ("browser-frame", "browser", "YnJvd3Nlcg=="),
+        ("new-frame", "computer", "bmV3"),
+        ("no-image", "computer", ""),
+    ] {
+        history.push(AgentMessage::Assistant(AssistantMessage {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: json!({"action":"screenshot"}),
+            }],
+            usage: None,
+            model: None,
+            metadata: Default::default(),
+        }));
+        history.push(AgentMessage::Tool(ToolResult {
+            tool_call_id: id.into(),
+            name: name.into(),
+            content: format!("metadata for {id}"),
+            status: if data.is_empty() {
+                ToolStatus::Error
+            } else {
+                ToolStatus::Success
+            },
+            elapsed_ms: None,
+            subagent_usages: vec![],
+            context_edit: None,
+            images: if data.is_empty() {
+                vec![]
+            } else {
+                vec![image(data)]
+            },
+        }));
+    }
+    let original = history.clone();
+    for (flavor, endpoint, reply) in [
+        (
+            ProviderFlavor::OpenAiChat,
+            "/chat/completions",
+            json!({"choices":[{"message":{"content":"ok"}}]}),
+        ),
+        (
+            ProviderFlavor::OpenAiResponses,
+            "/responses",
+            json!({"output_text":"ok"}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(ProviderConfig {
+            provider: "test".into(),
+            model: "test".into(),
+            base_url: server.uri(),
+            api_key: "test-key".into(),
+            flavor,
+        });
+        provider.complete(&history, &[]).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body = std::str::from_utf8(&requests[0].body).unwrap();
+        assert!(!body.contains("base64,b2xk"));
+        for data in ["bmV3", "dXNlcg==", "YnJvd3Nlcg=="] {
+            assert_eq!(body.matches(&format!("base64,{data}")).count(), 1);
+        }
+        assert!(body.contains("metadata for old-frame"));
+        assert!(body.contains("metadata for no-image"));
+    }
+    assert_eq!(history, original);
+}
+
+#[tokio::test]
 async fn responses_provider_sends_screenshot_tool_image_to_vision_model() {
     use agent_rs::agent::{ImageAttachment, ToolResult, ToolStatus};
     let server = MockServer::start().await;

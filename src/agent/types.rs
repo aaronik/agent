@@ -40,6 +40,18 @@ pub struct ToolResult {
     pub images: Vec<ImageAttachment>,
 }
 
+impl ToolResult {
+    pub(crate) fn is_desktop_image(&self) -> bool {
+        self.name == "computer" && !self.images.is_empty()
+    }
+
+    pub(crate) fn include_images(&self, latest_desktop: Option<&Self>) -> bool {
+        !self.images.is_empty()
+            && (!self.is_desktop_image()
+                || latest_desktop.is_some_and(|latest| std::ptr::eq(self, latest)))
+    }
+}
+
 // Relative to the edit's own message, so /compact can move the recent suffix
 // without retargeting its edits to different tool results.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +107,13 @@ pub enum AgentMessage {
 }
 
 impl AgentMessage {
+    pub(crate) fn latest_desktop_image(messages: &[Self]) -> Option<&ToolResult> {
+        messages.iter().rev().find_map(|message| match message {
+            Self::Tool(result) if result.is_desktop_image() => Some(result),
+            _ => None,
+        })
+    }
+
     pub fn content(&self) -> &str {
         match self {
             Self::System { content }

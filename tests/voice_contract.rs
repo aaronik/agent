@@ -545,3 +545,75 @@ fn test_config() -> agent_rs::voice::realtime::RealtimeConfig {
         wake_word: None,
     }
 }
+
+#[tokio::test]
+async fn realtime_replaces_desktop_image_from_replay_and_live_results() {
+    use agent_rs::agent::{ImageAttachment, ToolResult, ToolStatus};
+    use agent_rs::voice::realtime::RealtimeClient;
+    use futures_util::StreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = test_config();
+    config.base_url = format!("ws://{}/v1/realtime", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut events = Vec::new();
+        for _ in 0..10 {
+            let msg = socket.next().await.unwrap().unwrap();
+            events.push(serde_json::from_str::<serde_json::Value>(msg.to_text().unwrap()).unwrap());
+        }
+        events
+    });
+    let result = ToolResult {
+        name: "computer".into(),
+        tool_call_id: "desktop-frame".into(),
+        status: ToolStatus::Success,
+        content: r#"{"width":1600,"height":1000}"#.into(),
+        images: vec![ImageAttachment {
+            media_type: "image/jpeg".into(),
+            data: "abc".into(),
+        }],
+        subagent_usages: vec![],
+        elapsed_ms: None,
+        context_edit: None,
+    };
+    let mut old = result.clone();
+    old.tool_call_id = "old-frame".into();
+    old.images[0].data = "old".into();
+    config.history = vec![AgentMessage::Tool(old), AgentMessage::Tool(result.clone())];
+    let mut next = result.clone();
+    next.tool_call_id = "next-frame".into();
+    next.images[0].data = "next".into();
+    let mut latest = next.clone();
+    latest.tool_call_id = "latest-frame".into();
+    latest.images[0].data = "latest".into();
+    let replay = conversation_item_create_events(&config.history);
+    assert_eq!(replay.len(), 3);
+    assert_eq!(replay[0]["item"]["call_id"], "old-frame");
+    let mut client = RealtimeClient::connect(&config).await.unwrap();
+    client.send_tool_result(&next).await.unwrap();
+    client.send_tool_result(&latest).await.unwrap();
+    let events = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(events[1]["item"]["call_id"], "old-frame");
+    assert_eq!(events[2]["item"]["call_id"], "desktop-frame");
+    for (visual, deletion, data) in [(3, 5, "abc"), (6, 8, "next")] {
+        let id = events[visual]["item"]["id"].as_str().unwrap();
+        assert!(id.len() <= 32);
+        assert_eq!(
+            events[visual]["item"]["content"][1]["image_url"],
+            format!("data:image/jpeg;base64,{data}")
+        );
+        assert_eq!(
+            events[deletion],
+            json!({"type":"conversation.item.delete", "item_id":id})
+        );
+    }
+    assert_eq!(
+        events[9]["item"]["content"][1]["image_url"],
+        "data:image/jpeg;base64,latest"
+    );
+    assert_ne!(events[3]["item"]["id"], events[6]["item"]["id"]);
+}

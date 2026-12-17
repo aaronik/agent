@@ -25,6 +25,26 @@ The summary shows up to 50 recent events and request IDs; details are retained f
 
 These are read-only diagnostics, not a general DevTools Protocol or JavaScript execution interface.
 
+## macOS Computer Use (experimental)
+
+Start a hands-free session with an OpenAI Realtime model (`OPENAI_API_KEY` required):
+
+```sh
+cargo run -- --talk --computer --no-completion-sound
+```
+
+`-t -C` is the short form. `--computer` also works in text mode with a vision-capable model. It no longer takes a bundle ID: the tool can launch or switch apps and interact with any location on the built-in display, including the Dock, menus, and dialogs.
+
+1. In **System Settings → Privacy & Security**, give your launching terminal (or Agent, if listed separately) **Microphone**, **Accessibility**, and **Screen & System Audio Recording** access. Restart the terminal if prompted. Screenshots require macOS 14 or newer. You can ask “Check computer permissions” to diagnose access.
+2. Try: “Open TextEdit, make a new document, type ‘Computer Use test’, then switch to Finder. Don’t save anything.” You don’t have to switch apps yourself.
+3. Say **“stop”** to interrupt. The harness cancels pending tool actions on speech start and does not start a new response to the stop command. Actions macOS already received cannot be undone. With `--wake-word`, bare “stop” still works.
+
+For repeated actions, `press` accepts `bundle_id` plus an observed AX `identifier`, or `bundle_id` plus an exact `role` and `label` when no identifier is available. Repeat `menu_bar: true` for menus. Use several different selectors from one `inspect`, without sending `inspection` or `control`. Each press checks the last explicit observation and searches again in the same foreground process and AX window (or menu bar), even if the numeric IDs changed. Missing or ambiguous targets, incomplete live scans and scope changes fail without pressing. Inspect again after switching windows or using `open_app`. Input still invalidates numeric IDs. The original `inspection` + `control` pair remains snapshot-only. Prefer `type` for focused text and `key` for known shortcuts.
+
+The agent can inspect foreground Accessibility controls or menus, click (including right- and double-click), drag, scroll, type, and press shortcuts. Screenshots are on-demand JPEGs of the **entire built-in display**, at most 1600 pixels on the long edge. Coordinates are pixels from the top-left of the returned image, not macOS display points. Use `screenshot` with `grid: true` for 50-pixel guides and labels every 100 pixels along the edges. The overlay changes only the returned image, not the desktop, image dimensions, or click mapping. For sequences such as selecting a chess piece and clicking its destination, reuse the latest frame for single left clicks as long as the targets stay put. The tool checks foreground process and display geometry, not pixel changes: capture again when input may navigate, open a dialog, or move targets. A new capture, drag, scroll, right-click, double-click, key, type, accessibility press, or app launch invalidates the previous frame. There’s no video stream or external-display fallback. The agent is instructed to wait for explicit confirmation before sending, buying, deleting, or similar actions; the tool cannot determine those effects from arbitrary native UI.
+
+**Privacy:** The model can see anything visible on the built-in display, including notifications and other apps. Screenshots are saved in the conversation, but only the latest computer screenshot is kept in model context. Close or hide sensitive material before using the feature. The opt-in lasts only for this process and is not passed to subagents.
+
 ## Subagent activity
 
 When `spawn` runs in a live terminal, each child gets a temporary row showing its task, current tool intent or progress message, and elapsed time. “Waiting for model” means no tool is running. Children are marked done or failed individually; when the batch finishes, the rows collapse to one summary. Short terminals group overflow rows, and narrow terminals omit the clock. Piped output and `AGENT_NO_LIVE=1` keep the original final-result-only behavior. Results still reach the parent together, in request order.

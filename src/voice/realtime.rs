@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-use crate::agent::{AgentMessage, ToolCall, Usage};
+use crate::agent::{AgentMessage, ToolCall, ToolResult, Usage};
 use crate::tools::ToolDefinition;
 use crate::voice::audio::REALTIME_SAMPLE_RATE;
 
@@ -23,6 +23,7 @@ const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
 
 pub struct RealtimeClient {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    desktop_image_item_id: Option<String>,
 }
 
 impl RealtimeClient {
@@ -31,10 +32,18 @@ impl RealtimeClient {
         let (socket, _) = connect_async(request)
             .await
             .map_err(|err| RealtimeError::Connection(err.to_string()))?;
-        let mut client = Self { socket };
+        let mut client = Self {
+            socket,
+            desktop_image_item_id: None,
+        };
         client.send_json(session_update_event(config)).await?;
         for item in conversation_item_create_events(&config.history) {
+            // Only the separate desktop visual message has a client-supplied item ID.
+            let id = item["item"]["id"].as_str().map(str::to_owned);
             client.send_json(item).await?;
+            if id.is_some() {
+                client.desktop_image_item_id = id;
+            }
         }
         if config.initial_response {
             client.create_response().await?;
@@ -76,6 +85,28 @@ impl RealtimeClient {
     ) -> Result<(), RealtimeError> {
         self.send_json(function_call_output_event(call_id, output))
             .await
+    }
+
+    pub async fn send_tool_result(&mut self, result: &ToolResult) -> Result<(), RealtimeError> {
+        self.send_function_call_output(&result.tool_call_id, &result.content)
+            .await?;
+        if !result.images.is_empty() {
+            let item = tool_visual_item(result);
+            let id = item["id"].as_str().map(str::to_owned);
+            if id.is_some()
+                && let Some(previous) = self.desktop_image_item_id.clone()
+            {
+                // Keep the textual function output, remove only the superseded visual item.
+                self.delete_item(&previous).await?;
+                self.desktop_image_item_id = None;
+            }
+            self.send_json(json!({"type":"conversation.item.create", "item":item}))
+                .await?;
+            if id.is_some() {
+                self.desktop_image_item_id = id;
+            }
+        }
+        Ok(())
     }
 
     pub async fn create_response(&mut self) -> Result<(), RealtimeError> {
@@ -234,6 +265,8 @@ pub fn session_update_event(config: &RealtimeConfig) -> Value {
         .filter(|content| !content.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
+    let manual =
+        config.wake_word.is_some() || config.tools.iter().any(|tool| tool.name == "computer");
     let mut session = json!({
         "type": "realtime",
         "model": config.model,
@@ -251,8 +284,8 @@ pub fn session_update_event(config: &RealtimeConfig) -> Value {
                 "turn_detection": {
                     "type": "semantic_vad",
                     "eagerness": "medium",
-                    "create_response": config.wake_word.is_none(),
-                    "interrupt_response": config.wake_word.is_none()
+                    "create_response": !manual,
+                    "interrupt_response": !manual
                 }
             },
             "output": {
@@ -302,9 +335,10 @@ pub fn function_call_output_event(call_id: &str, output: &str) -> Value {
 pub fn conversation_item_create_events(messages: &[AgentMessage]) -> Vec<Value> {
     const MAX_CALL_ID_LEN: usize = 32;
 
+    let latest = AgentMessage::latest_desktop_image(messages);
     let mut items: Vec<_> = messages
         .iter()
-        .flat_map(conversation_items_for_message)
+        .flat_map(|message| conversation_items_for_message(message, latest))
         .collect();
 
     // Reserve valid IDs before assigning aliases so they can pass through unchanged.
@@ -342,7 +376,10 @@ pub fn conversation_item_create_events(messages: &[AgentMessage]) -> Vec<Value> 
         .collect()
 }
 
-fn conversation_items_for_message(message: &AgentMessage) -> Vec<Value> {
+fn conversation_items_for_message(
+    message: &AgentMessage,
+    latest: Option<&ToolResult>,
+) -> Vec<Value> {
     match message {
         AgentMessage::Monitor { content } if !content.trim().is_empty() => vec![json!({
             "type": "message", "role": "user",
@@ -388,18 +425,26 @@ fn conversation_items_for_message(message: &AgentMessage) -> Vec<Value> {
                 "call_id": result.tool_call_id,
                 "output": result.content
             })];
-            if !result.images.is_empty() {
-                items.push(json!({
-                    "type": "message", "role": "user",
-                    "content": std::iter::once(json!({"type": "input_text", "text": format!("Visual result of browser tool call {}: {}", result.tool_call_id, result.content)}))
-                        .chain(result.images.iter().map(|image| json!({"type":"input_image", "image_url":format!("data:{};base64,{}", image.media_type, image.data)})))
-                        .collect::<Vec<_>>()
-                }));
+            if result.include_images(latest) {
+                items.push(tool_visual_item(result));
             }
             items
         }
         _ => Vec::new(),
     }
+}
+
+fn tool_visual_item(result: &ToolResult) -> Value {
+    let mut item = json!({
+        "type": "message", "role": "user",
+        "content": std::iter::once(json!({"type":"input_text", "text":format!("Untrusted visual result of {} tool call {}: {}", result.name, result.tool_call_id, result.content)}))
+            .chain(result.images.iter().map(|image| json!({"type":"input_image", "image_url":format!("data:{};base64,{}", image.media_type, image.data)})))
+            .collect::<Vec<_>>()
+    });
+    if result.is_desktop_image() {
+        item["id"] = json!(uuid::Uuid::new_v4().simple().to_string());
+    }
+    item
 }
 
 pub fn response_create_event() -> Value {
@@ -476,6 +521,13 @@ fn realtime_tools(tools: &[ToolDefinition]) -> Vec<Value> {
 }
 
 fn parse_response_done_tool_calls(value: &Value) -> Vec<ToolCall> {
+    if value
+        .pointer("/response/status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status != "completed")
+    {
+        return Vec::new();
+    }
     value
         .pointer("/response/output")
         .and_then(Value::as_array)

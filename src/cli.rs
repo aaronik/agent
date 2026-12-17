@@ -211,6 +211,12 @@ pub struct Args {
     #[arg(long, help = "Disable spawning subagents for this run")]
     pub no_subagent: bool,
     #[arg(
+        short = 'C',
+        long,
+        help = "Opt in to desktop-wide macOS control in text or talk mode"
+    )]
+    pub computer: bool,
+    #[arg(
         short = 'g',
         long,
         value_name = "SHELL",
@@ -222,12 +228,21 @@ pub struct Args {
 }
 
 pub async fn run() -> Result<(), Box<dyn Error>> {
-    let args = Args::parse();
+    run_from_cli_args(Args::parse()).await
+}
+
+pub async fn run_from_cli_args(args: Args) -> Result<(), Box<dyn Error>> {
     let prompt_prefill = capture_piped_prompt_prefill(&args)?;
     run_with_args_and_prefill(args, prompt_prefill).await
 }
 
 fn validate_args(args: &Args) -> Result<(), Box<dyn Error>> {
+    if args.computer && !cfg!(target_os = "macos") {
+        return Err("--computer is only available on macOS".into());
+    }
+    if args.computer && args.command {
+        return Err("--computer cannot be combined with --command".into());
+    }
     if args.wake_word.is_some() && !args.talk {
         return Err("--wake-word requires --talk".into());
     }
@@ -314,6 +329,9 @@ async fn run_with_args_and_prefill(
     }
     print_agent_header(&model_name, session.fast);
     println!("sessionId: {}", session.session_id);
+    if args.computer {
+        println!("Desktop Computer Use enabled; screenshots include the whole built-in display.");
+    }
     if args.resume.is_none() || args.new {
         print_agents_files(&loaded_agents_files);
     }
@@ -374,7 +392,7 @@ async fn run_with_args_and_prefill(
                 &system_prompt(),
                 args.single,
                 allow_git_writes,
-                args.wake_word.as_deref(),
+                (args.wake_word.as_deref(), args.computer),
             )
             .await;
             match talk_result {
@@ -538,6 +556,7 @@ async fn run_with_args_and_prefill(
                 allow_git_writes,
                 args.no_subagent,
                 (session.fast, session.trim_context),
+                args.computer,
                 monitor_enabled.then(|| monitors.manager.clone()),
                 (&display, &live_subagent_usages),
             )?);
@@ -989,6 +1008,7 @@ async fn run_command_mode(args: &Args) -> Result<(), Box<dyn Error>> {
             allow_git: args.allow_git,
             no_completion_sound: args.no_completion_sound,
             no_subagent: false,
+            computer: false,
             generate_completions: None,
             query: Vec::new(),
         },
@@ -2122,6 +2142,7 @@ async fn handle_slash_command(
                     allow_git: *allow_git_writes,
                     no_completion_sound: args.no_completion_sound,
                     no_subagent: args.no_subagent,
+                    computer: args.computer,
                     generate_completions: None,
                 },
                 store,
@@ -2449,12 +2470,16 @@ fn build_loop_runner(
     allow_git_writes: bool,
     no_subagent: bool,
     (fast, trim_context): (bool, bool),
+    computer: bool,
     monitor: Option<MonitorManager>,
     (display, live_subagent_usages): (&Arc<TerminalDisplay>, &Arc<Mutex<Vec<SubagentUsage>>>),
 ) -> Result<AgentLoop<Box<dyn Provider>>, Box<dyn Error>> {
     let mut tools = build_tool_registry(allow_git_writes, !no_subagent)
         .with_spawn_fast_mode(fast)
         .with_context_trimming(trim_context);
+    if computer {
+        tools = tools.with_computer();
+    }
     if !no_subagent && display.live_enabled() && std::io::stdout().is_terminal() {
         let display = Arc::clone(display);
         let usages = Arc::clone(live_subagent_usages);

@@ -1484,3 +1484,100 @@ fn opt_in_trim_tool_prompts_batched_trimming_without_growing_description() {
         assert!(guidance.contains(cue), "missing trim cue: {cue}");
     }
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn computer_is_opt_in_and_rejects_invalid_desktop_calls() {
+    use agent_rs::agent::{CancellationToken, ToolStatus};
+
+    let status = json!({"intent": "Check permissions", "action": "status"});
+    let default = ToolRegistry::new();
+    assert!(
+        !default
+            .definitions()
+            .iter()
+            .any(|tool| tool.name == "computer")
+    );
+    let denied = default
+        .execute("not-enabled".into(), "computer", status.clone())
+        .await;
+    assert_eq!(denied.status, ToolStatus::Error);
+    assert!(denied.content.contains("unknown tool"));
+
+    let registry = default.with_computer();
+    let tool = registry
+        .definitions()
+        .iter()
+        .find(|tool| tool.name == "computer")
+        .unwrap();
+    assert!(tool.parameters["properties"]["action"].is_object());
+    for field in [
+        "bundle_id",
+        "menu_bar",
+        "identifier",
+        "role",
+        "label",
+        "control",
+        "inspection",
+    ] {
+        assert!(tool.parameters["properties"][field].is_object(), "{field}");
+    }
+    assert!(tool.parameters["properties"]["grid"].is_object());
+    assert!(tool.description.contains("grid=true"));
+    assert!(tool.description.contains("same window"));
+    let unobserved = registry.execute("no-scope".into(), "computer", json!({
+        "action":"press", "bundle_id":"com.example.App", "identifier":"save", "intent":"Check scope"
+    })).await;
+    assert_eq!(unobserved.status, ToolStatus::Error);
+    assert!(
+        unobserved.content.contains("inspect"),
+        "{}",
+        unobserved.content
+    );
+    let result = registry.execute("status".into(), "computer", status).await;
+    assert_eq!(result.status, ToolStatus::Success, "{}", result.content);
+    let state: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+    assert!(state["frontmost_app"].is_object() || state["frontmost_app"].is_null());
+    assert!(state["accessibility"].is_boolean());
+    assert!(state["screen_recording"].is_boolean());
+    assert!(result.images.is_empty());
+
+    for input in [
+        json!({"action":"status", "grid":true}),
+        json!({"action":"screenshot", "grid":"true"}),
+        json!({"action":"click", "x":1, "y":2}),
+        json!({"action":"click", "x":-1, "y":2, "frame":"test"}),
+        json!({"action":"scroll", "x":1, "y":2, "pixels":0, "frame":"test"}),
+        json!({"action":"press", "control":0, "inspection":"test"}),
+        json!({"action":"key", "key":"unknown"}),
+        json!({"action":"type", "text":""}),
+        json!({"action":"status", "app":"com.apple.Terminal"}),
+        json!({"action":"open_app", "bundle_id":"/Applications/TextEdit.app"}),
+        json!({"action":"drag", "x":1, "y":2, "frame":"test", "to_x":10}),
+        json!({"action":"click", "x":1, "y":2, "frame":"test", "click_count":3}),
+    ] {
+        let mut input = input;
+        input["intent"] = json!("Test validation");
+        let result = registry.execute("invalid".into(), "computer", input).await;
+        assert_eq!(result.status, ToolStatus::Error);
+        assert!(
+            result.content.contains("invalid computer arguments"),
+            "{}",
+            result.content
+        );
+    }
+
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let result = registry
+        .execute_cancellable(
+            "cancelled".into(),
+            "computer",
+            json!({"action":"screenshot", "intent":"Test cancellation"}),
+            &cancellation,
+        )
+        .await;
+    assert_eq!(result.status, ToolStatus::Error);
+    assert!(result.content.contains("cancelled"));
+    assert!(result.images.is_empty());
+}
