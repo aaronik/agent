@@ -147,6 +147,13 @@ fn realtime_events_drive_audio_transcripts_and_barge_in() {
 }
 
 #[test]
+fn realtime_instructions_delegate_through_the_spawn_tool() {
+    let instructions = agent_rs::voice::realtime::voice_instructions("Base prompt");
+    assert!(instructions.contains("use the spawn tool"));
+    assert!(!instructions.contains("via the agent command"));
+}
+
+#[test]
 fn realtime_session_update_exposes_agent_tools() {
     let mut config = test_config();
     config.tools = vec![ToolDefinition {

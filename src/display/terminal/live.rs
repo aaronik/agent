@@ -34,6 +34,7 @@ pub struct LiveRenderer {
     width: u16,
     height: u16,
     active: bool,
+    show_input: bool,
     status: String,
     input: String,
     cursor: usize,
@@ -63,6 +64,7 @@ impl LiveRenderer {
             width,
             height,
             active: false,
+            show_input: true,
             status: String::new(),
             input: String::new(),
             cursor: 0,
@@ -79,6 +81,15 @@ impl LiveRenderer {
     }
 
     pub fn start(&mut self, status: &str) -> String {
+        self.start_with_input(status, true)
+    }
+
+    pub fn start_voice(&mut self, status: &str) -> String {
+        self.start_with_input(status, false)
+    }
+
+    fn start_with_input(&mut self, status: &str, show_input: bool) -> String {
+        self.show_input = show_input;
         self.active = true;
         self.status = status.into();
         // Establish a known output position without erasing existing output.
@@ -105,7 +116,7 @@ impl LiveRenderer {
     }
 
     pub fn input_lines(&self) -> Vec<String> {
-        if self.height < 4 || self.width < 6 {
+        if !self.show_input || self.height < 4 || self.width < 6 {
             return Vec::new();
         }
         // Leave a spare column so drawing the footer never triggers autowrap.
@@ -306,7 +317,7 @@ impl LiveRenderer {
             return String::new();
         }
         let lines = self.input_lines();
-        if lines.is_empty() {
+        if self.height < 4 || self.width < 6 {
             return self.restore_cursor();
         }
         let activity = self.activity_lines(lines.len());

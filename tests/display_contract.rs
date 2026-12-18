@@ -1439,6 +1439,61 @@ fn spawn_activity(
 }
 
 #[test]
+fn voice_tool_activity_has_no_text_prompt_and_cleans_up() {
+    use agent_rs::tools::SpawnState::{Done, Status};
+
+    let mut terminal = vt100::Parser::new(24, 80, 100);
+    let mut live = LiveRenderer::new(80, 24);
+    feed(&mut terminal, live.start_voice("Model: gpt-realtime"));
+    let call = ToolCall {
+        id: "voice-spawn".into(),
+        name: "spawn".into(),
+        arguments: json!({"intent":"Delegate a task"}),
+    };
+    feed(&mut terminal, live.tool_start(&call));
+    let activity = |state| spawn_activity("voice-spawn", 0, 1, "Review docs", state);
+    feed(
+        &mut terminal,
+        live.spawn_activity(&activity(Status("Reading".into()))),
+    );
+    feed(&mut terminal, live.output("You: voice transcript\n"));
+    let visible = terminal.screen().contents();
+    for text in [
+        "You: voice transcript",
+        "Running] spawn",
+        "Review docs",
+        "Reading",
+        "Model: gpt-realtime",
+    ] {
+        assert!(visible.contains(text), "{visible}");
+    }
+    assert!(live.input_lines().is_empty());
+
+    feed(&mut terminal, live.spawn_activity(&activity(Done)));
+    feed(
+        &mut terminal,
+        live.tool_result(&call.id, "Final tool output\n"),
+    );
+    feed(&mut terminal, live.finish());
+    let history = transcript(&mut terminal);
+    for text in [
+        "You: voice transcript",
+        "Spawn: 1 done",
+        "Final tool output",
+    ] {
+        assert_eq!(
+            terminal.screen().contents().matches(text).count(),
+            1,
+            "{history}"
+        );
+    }
+    for text in ["Running]", "Reading", "Model: gpt-realtime"] {
+        assert!(!history.contains(text), "{history}");
+    }
+    assert!(!terminal.screen().hide_cursor());
+}
+
+#[test]
 fn spawn_activity_updates_in_place_and_leaves_one_summary() {
     use agent_rs::tools::SpawnState::*;
 

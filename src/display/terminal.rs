@@ -163,13 +163,25 @@ impl TerminalDisplay {
     }
 
     pub fn render_turn_submitted(&self, status_line: &str) {
+        self.start_live(status_line, LiveRenderer::start);
+    }
+
+    pub(crate) fn start_voice(&self, status_line: &str) {
+        self.start_live(status_line, LiveRenderer::start_voice);
+    }
+
+    pub(crate) fn render_plain_text(&self, text: &str) {
+        self.output(&sanitize_terminal_text(text));
+    }
+
+    fn start_live(&self, status_line: &str, start: fn(&mut LiveRenderer, &str) -> String) {
         if self.live_enabled
             && io::stdout().is_terminal()
             && let Ok((width, height)) = crossterm::terminal::size()
             && let Ok(mut renderer) = self.renderer.lock()
         {
             let mut live = LiveRenderer::new(width, height);
-            write_render_transaction(&live.start(status_line), true);
+            write_render_transaction(&start(&mut live, status_line), true);
             *renderer = Some(live);
         }
     }

@@ -40,7 +40,7 @@ use crate::tools::{SpawnState, ToolRegistry};
 
 const COMPLETION_MENU_NAME: &str = "completion_menu";
 const TOGGLE_TALK_HOST_COMMAND: &str = "agent:toggle-talk";
-const SPINNER_UPDATE_INTERVAL: Duration = Duration::from_millis(128);
+pub(crate) const SPINNER_UPDATE_INTERVAL: Duration = Duration::from_millis(128);
 
 struct ChildActivity(bool);
 
@@ -1451,10 +1451,10 @@ impl EscAbortWatcher {
             let stop_watcher = Arc::clone(&stop);
             let watcher_editor = Arc::clone(&editor);
             tokio::task::spawn_blocking(move || {
-                if InputModeGuard::enable().is_err() {
+                let Ok(_input_mode) = InputModeGuard::enable() else {
                     return;
-                }
-                let _input_mode = InputModeGuard;
+                };
+
                 while !stop_watcher.load(Ordering::SeqCst) && !cancellation_token.is_cancelled() {
                     let next_event = {
                         let _input = crate::display::TERMINAL_INPUT
@@ -1531,11 +1531,11 @@ impl EscAbortWatcher {
 }
 
 #[cfg(unix)]
-struct InputModeGuard;
+pub(crate) struct InputModeGuard;
 
 #[cfg(unix)]
 impl InputModeGuard {
-    fn enable() -> std::io::Result<()> {
+    pub(crate) fn enable() -> std::io::Result<Self> {
         use std::mem::MaybeUninit;
 
         let mut termios = MaybeUninit::<libc::termios>::uninit();
@@ -1555,7 +1555,7 @@ impl InputModeGuard {
         *terminal_mode_original()
             .lock()
             .expect("terminal mode lock poisoned") = Some(original);
-        Ok(())
+        Ok(Self)
     }
 }
 
@@ -1607,12 +1607,13 @@ fn apply_esc_abort_input_mode(termios: &mut libc::termios) {
 }
 
 #[cfg(not(unix))]
-struct InputModeGuard;
+pub(crate) struct InputModeGuard;
 
 #[cfg(not(unix))]
 impl InputModeGuard {
-    fn enable() -> std::io::Result<()> {
-        enable_raw_mode()
+    pub(crate) fn enable() -> std::io::Result<Self> {
+        enable_raw_mode()?;
+        Ok(Self)
     }
 }
 
@@ -3023,6 +3024,9 @@ fn fuzzy_subsequence_score(candidate: &str, query: &str) -> Option<usize> {
     }
     Some(score)
 }
+
+#[cfg(all(test, unix))]
+mod display_parity_tests;
 
 #[cfg(test)]
 mod tests {

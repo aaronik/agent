@@ -1,7 +1,9 @@
 use std::error::Error;
+use std::future::Future;
 use std::io::IsTerminal;
+use std::pin::Pin;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -12,12 +14,12 @@ use tokio::sync::mpsc;
 use crate::agent::{
     AgentMessage, AssistantMessage, CancellationToken, ToolCall, ToolResult, ToolStatus,
 };
-use crate::cli::EscAbortWatcher;
+use crate::cli::InputModeGuard;
 use crate::display::TerminalDisplay;
 use crate::providers::{format_cost_and_context_line, parse_model_id};
 use crate::session::{Session, SessionStore};
 use crate::tools::ToolRegistry;
-use crate::voice::audio::AudioIo;
+use crate::voice::audio::{AudioError, AudioIo, PlaybackQueue};
 use crate::voice::realtime::{
     RealtimeClient, RealtimeConfig, RealtimeError, RealtimeEvent, voice_instructions,
 };
@@ -116,7 +118,12 @@ pub async fn run_talk_session(
         response_active: config.initial_response,
         ..Default::default()
     });
+    let display = Arc::new(TerminalDisplay::new());
     let _ctrl_c_exit_trap = CtrlCExitTrap::spawn(session.session_id.clone());
+    if display.live_enabled() && std::io::stdout().is_terminal() {
+        let display = Arc::clone(&display);
+        tools = tools.with_spawn_activity(move |activity| display.render_spawn_activity(activity));
+    }
     println!(
         "\n[agent voice]\nmodel: {}\nvoice: {}\nspeed: {:.2}x",
         config.model, config.voice, config.voice_speed
@@ -132,29 +139,31 @@ pub async fn run_talk_session(
     }
 
     let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<Vec<i16>>();
-    let audio = AudioIo::start(audio_tx)?;
-    audio.keepalive();
-    let playback = audio.playback();
+    // Keep the native streams alive for the entire session.
+    let (_audio, playback) = start_session_audio(audio_tx)?;
     let mut client = RealtimeClient::connect(&config).await?;
-    let display = TerminalDisplay::new();
+    let _input_mode = std::io::stdin()
+        .is_terminal()
+        .then(InputModeGuard::enable)
+        .and_then(Result::ok);
+    display.start_voice(&voice_footer(session, &config.model, allow_git_writes));
     let mut input_gate = InputAudioGate::default();
     let mut wake_response_gate = WakeResponseGate {
         active: config.initial_response && config.wake_word.is_some(),
         ..Default::default()
     };
     let mut cancellation_token = CancellationToken::new();
-    let mut esc_abort = EscAbortWatcher::spawn(cancellation_token.clone());
+    let active_cancellation = Arc::new(Mutex::new(cancellation_token.clone()));
     let (control_tx, mut control_rx) = mpsc::unbounded_channel();
-    let control_watcher = VoiceControlWatcher::spawn(control_tx);
+    let control_watcher = VoiceControlWatcher::spawn(control_tx, Arc::clone(&active_cancellation));
 
-    loop {
+    let exit = loop {
         match talk_loop_tick(TalkLoopTick {
             client: &mut client,
             audio_rx: &mut audio_rx,
             control_rx: &mut control_rx,
             input_gate: &mut input_gate,
             wake_response_gate: &mut wake_response_gate,
-            audio: &audio,
             playback: &playback,
             tools: &tools,
             display: &display,
@@ -175,51 +184,55 @@ pub async fn run_talk_session(
                     desktop.abort();
                     *desktop = DesktopVoice::default();
                 }
-                eprintln!("[voice warning] {err}; reconnecting...");
-                audio.clear_playback();
+                display.finish_turn();
+                display.render_plain_text(&format!("[voice warning] {err}; reconnecting...\n"));
+                playback.clear();
                 match RealtimeClient::connect(&reconnect_config(&config, session)).await {
                     Ok(reconnected_client) => {
                         client = reconnected_client;
                         wake_response_gate = WakeResponseGate::default();
                     }
-                    Err(err) => {
-                        esc_abort.stop().await;
-                        control_watcher.stop().await;
-                        return Err(err.into());
-                    }
+                    Err(err) => break Err(err.into()),
                 }
-                print_status("reconnected");
+                print_status(&display, "reconnected");
+                display.start_voice(&voice_footer(session, &config.model, allow_git_writes));
             }
-            TalkLoopAction::ToggleText => {
-                esc_abort.stop().await;
-                control_watcher.stop().await;
-                return Ok(TalkSessionExit::ToggleText);
-            }
-            TalkLoopAction::Ended => break,
-            TalkLoopAction::Error(err) => {
-                esc_abort.stop().await;
-                control_watcher.stop().await;
-                return Err(err);
-            }
+            TalkLoopAction::ToggleText => break Ok(TalkSessionExit::ToggleText),
+            TalkLoopAction::Ended => break Ok(TalkSessionExit::Ended),
+            TalkLoopAction::Error(err) => break Err(err),
         }
 
         if cancellation_token.is_cancelled() {
             if let Some(desktop) = &mut desktop {
                 desktop.interrupt();
             }
-            print_status("cancelled");
-            audio.clear_playback();
+            print_status(&display, "cancelled");
+            playback.clear();
             let _ = client.cancel_response().await;
             wake_response_gate.pending = None;
-            esc_abort.stop().await;
             cancellation_token = CancellationToken::new();
-            esc_abort = EscAbortWatcher::spawn(cancellation_token.clone());
+            *active_cancellation.lock().expect("voice cancellation lock") =
+                cancellation_token.clone();
         }
-    }
+    };
 
-    esc_abort.stop().await;
+    drop(desktop);
     control_watcher.stop().await;
-    Ok(TalkSessionExit::Ended)
+    display.finish_turn();
+    exit
+}
+
+fn start_session_audio(
+    input: mpsc::UnboundedSender<Vec<i16>>,
+) -> Result<(Option<AudioIo>, PlaybackQueue), AudioError> {
+    // Realtime protocol tests run the real CLI without opening host audio devices.
+    #[cfg(test)]
+    if std::env::var_os("AGENT_TEST_DISABLE_VOICE_AUDIO").is_some() {
+        return Ok((None, PlaybackQueue::default()));
+    }
+    let audio = AudioIo::start(input)?;
+    let playback = audio.playback();
+    Ok((Some(audio), playback))
 }
 
 pub fn talk_model_name(model_name: &str) -> String {
@@ -269,10 +282,9 @@ struct TalkLoopTick<'a> {
     control_rx: &'a mut mpsc::UnboundedReceiver<VoiceControlEvent>,
     input_gate: &'a mut InputAudioGate,
     wake_response_gate: &'a mut WakeResponseGate,
-    audio: &'a AudioIo,
     playback: &'a crate::voice::audio::PlaybackQueue,
     tools: &'a ToolRegistry,
-    display: &'a TerminalDisplay,
+    display: &'a Arc<TerminalDisplay>,
     model_name: &'a str,
     store: &'a SessionStore,
     session: &'a mut Session,
@@ -287,20 +299,18 @@ async fn talk_loop_tick(mut context: TalkLoopTick<'_>) -> TalkLoopAction {
     tokio::select! {
         result = async {
             match context.desktop.as_deref_mut().and_then(|desktop| desktop.batch.as_mut()) {
-                Some(batch) => (&mut batch.task).await,
+                Some(batch) => batch.work.as_mut().await,
                 None => std::future::pending().await,
             }
         } => {
             let desktop = context.desktop.expect("desktop batch only exists in desktop mode");
             let mut batch = desktop.batch.take().expect("completed desktop batch");
             let result = async {
-                let results = result?;
                 let start = context.session.messages.len();
                 if let Some(assistant) = batch.assistant.take() {
                     context.session.messages.push(AgentMessage::Assistant(assistant));
                 }
-                for result in results {
-                    context.display.render_tool_result(&result);
+                for result in result {
                     context.session.messages.push(AgentMessage::Tool(result));
                 }
                 context.store.save(context.session)?;
@@ -309,6 +319,7 @@ async fn talk_loop_tick(mut context: TalkLoopTick<'_>) -> TalkLoopAction {
                         context.client.send_tool_result(result).await?;
                     }
                 }
+                context.display.update_working_footer(&voice_footer(context.session, context.model_name, context.allow_git_writes));
                 desktop.continue_after_batch(context.client).await?;
                 Ok::<_, Box<dyn Error>>(())
             }.await;
@@ -323,7 +334,7 @@ async fn talk_loop_tick(mut context: TalkLoopTick<'_>) -> TalkLoopAction {
             match action {
                 InputAudioAction::SuppressEcho => return TalkLoopAction::Continue,
                 InputAudioAction::BargeIn => {
-                    context.audio.clear_playback();
+                    context.playback.clear();
                     if let Some(desktop) = context.desktop.as_deref_mut() { desktop.interrupt(); }
                     if let Err(err) = context.client.cancel_response().await
                         && is_recoverable_realtime_error(&err)
@@ -343,7 +354,7 @@ async fn talk_loop_tick(mut context: TalkLoopTick<'_>) -> TalkLoopAction {
             let event = match event {
                 Ok(Some(event)) => event,
                 Ok(None) => {
-                    println!("voice session ended by server");
+                    context.display.render_plain_text("voice session ended by server\n");
                     return TalkLoopAction::Ended;
                 }
                 Err(err) if is_recoverable_realtime_error(&err) => {
@@ -359,7 +370,6 @@ async fn talk_loop_tick(mut context: TalkLoopTick<'_>) -> TalkLoopAction {
                 client: context.client,
                 tools: context.tools,
                 display: context.display,
-                audio: context.audio,
                 playback: context.playback,
                 model_name: context.model_name,
                 store: context.store,
@@ -387,23 +397,23 @@ async fn talk_loop_tick(mut context: TalkLoopTick<'_>) -> TalkLoopAction {
         Some(control) = context.control_rx.recv() => {
             match control {
                 VoiceControlEvent::ToggleText => {
-                    println!("\nreturning to text mode");
-                    context.audio.clear_playback();
+                    context.display.render_plain_text("\nreturning to text mode\n");
+                    context.playback.clear();
                     let _ = context.client.cancel_response().await;
                     TalkLoopAction::ToggleText
                 }
                 VoiceControlEvent::Exit => {
-                    println!("\nending voice session");
-                    context.audio.clear_playback();
+                    context.display.render_plain_text("\nending voice session\n");
+                    context.playback.clear();
                     TalkLoopAction::Ended
                 }
             }
         }
         _ = context.cancellation_token.cancelled() => TalkLoopAction::Continue,
         _ = tokio::signal::ctrl_c() => {
-            println!("\nending voice session");
-            println!("sessionId: {}", context.session.session_id);
-            context.audio.clear_playback();
+            context.display.render_plain_text("\nending voice session\n");
+            context.display.render_plain_text(&format!("sessionId: {}\n", context.session.session_id));
+            context.playback.clear();
             TalkLoopAction::Ended
         }
     }
@@ -452,8 +462,7 @@ fn is_recoverable_realtime_connection_message(message: &str) -> bool {
 struct RealtimeEventContext<'a> {
     client: &'a mut RealtimeClient,
     tools: &'a ToolRegistry,
-    display: &'a TerminalDisplay,
-    audio: &'a AudioIo,
+    display: &'a Arc<TerminalDisplay>,
     playback: &'a crate::voice::audio::PlaybackQueue,
     model_name: &'a str,
     store: &'a SessionStore,
@@ -476,8 +485,8 @@ async fn handle_realtime_event(
         RealtimeEvent::AudioDelta(_) if context.wake_response_gate.pending.is_some() => {}
         RealtimeEvent::AudioDelta(samples) => context.playback.push_pcm16(&samples),
         RealtimeEvent::SpeechStarted if context.wake_word.is_none() => {
-            context.audio.clear_playback();
-            print_status("interrupted");
+            context.playback.clear();
+            print_status(context.display, "interrupted");
         }
         RealtimeEvent::SpeechStarted => {}
         RealtimeEvent::UserTranscript {
@@ -496,10 +505,10 @@ async fn handle_realtime_event(
                 let Some(command) = command else {
                     return Ok(());
                 };
-                context.audio.clear_playback();
+                context.playback.clear();
                 if context.wake_response_gate.queue_command(command) {
                     context.client.cancel_response().await?;
-                    print_status("interrupted");
+                    print_status(context.display, "interrupted");
                 } else {
                     context.client.create_user_text(command).await?;
                     context.client.create_response().await?;
@@ -509,7 +518,9 @@ async fn handle_realtime_event(
                 transcript.trim().to_string()
             };
             if !content.is_empty() {
-                println!("\nYou: {content}");
+                context
+                    .display
+                    .render_plain_text(&format!("\nYou: {content}\n"));
                 context
                     .session
                     .messages
@@ -519,7 +530,9 @@ async fn handle_realtime_event(
         }
         RealtimeEvent::AssistantTranscript(transcript) => {
             if !transcript.trim().is_empty() {
-                println!("Agent: {}", transcript.trim());
+                context
+                    .display
+                    .render_plain_text(&format!("Agent: {}\n", transcript.trim()));
                 context.session.messages.push(assistant_message(
                     transcript,
                     None,
@@ -529,7 +542,9 @@ async fn handle_realtime_event(
             }
         }
         RealtimeEvent::Error(message) if is_benign_realtime_error(&message) => {
-            eprintln!("[voice warning] {message}");
+            context
+                .display
+                .render_plain_text(&format!("[voice warning] {message}\n"));
         }
         RealtimeEvent::Error(message) => return Err(RealtimeError::Connection(message).into()),
         RealtimeEvent::ResponseDone { tool_calls, usage } => {
@@ -539,11 +554,15 @@ async fn handle_realtime_event(
             } else {
                 handle_tool_calls(tool_calls, usage, context).await?;
             }
-            print_cost_and_context(
+            let footer = voice_footer(
                 context.session,
                 context.model_name,
                 context.allow_git_writes,
             );
+            context.display.update_working_footer(&footer);
+            if !context.display.live_enabled() || !std::io::stdout().is_terminal() {
+                context.display.render_plain_text(&format!("\n{footer}\n"));
+            }
             if context.wake_word.is_some()
                 && let Some(command) = context.wake_response_gate.response_done()
             {
@@ -567,14 +586,14 @@ struct DesktopVoice {
 struct DesktopBatch {
     assistant: Option<AssistantMessage>,
     cancel: CancellationToken,
-    task: tokio::task::JoinHandle<Vec<ToolResult>>,
+    work: Pin<Box<dyn Future<Output = Vec<ToolResult>> + Send>>,
 }
 
 impl Drop for DesktopBatch {
     fn drop(&mut self) {
         self.cancel.cancel();
-        // Allow the dispatcher to complete its cancelled results. An in-flight
-        // native action independently checks the same token before posting input.
+        // The dispatcher is dropped with the batch. An in-flight native
+        // action independently checks this token before posting input.
     }
 }
 
@@ -632,7 +651,7 @@ async fn handle_desktop_event(
         RealtimeEvent::SpeechStarted => {
             let cancel_response = desktop.response_active && !desktop.blocked;
             desktop.interrupt();
-            context.audio.clear_playback();
+            context.playback.clear();
             if cancel_response {
                 context.client.cancel_response().await?;
             }
@@ -656,7 +675,7 @@ async fn handle_desktop_event(
                 if stop {
                     let cancel_response = desktop.response_active && !desktop.blocked;
                     desktop.interrupt();
-                    context.audio.clear_playback();
+                    context.playback.clear();
                     if cancel_response {
                         context.client.cancel_response().await?;
                     }
@@ -665,7 +684,7 @@ async fn handle_desktop_event(
                     context.client.delete_item(&item_id).await?;
                 }
                 if stop {
-                    print_status("desktop control stopped");
+                    print_status(context.display, "desktop control stopped");
                     context
                         .client
                         .create_user_text(
@@ -685,7 +704,9 @@ async fn handle_desktop_event(
                 context.client.delete_item(&item_id).await?;
                 context.client.create_user_text(command).await?;
             }
-            println!("\nYou: {command}");
+            context
+                .display
+                .render_plain_text(&format!("\nYou: {command}\n"));
             context.session.messages.push(AgentMessage::User {
                 content: command.into(),
             });
@@ -726,26 +747,33 @@ async fn handle_desktop_event(
                         }
                     }
                 } else {
-                    for call in &tool_calls {
-                        context.display.render_tool_start(call);
-                    }
                     let cancel = CancellationToken::new();
-                    let tools = context.tools.clone();
-                    let token = cancel.clone();
-                    let task = tokio::spawn(run_desktop_batch(tools, tool_calls, token));
+                    let work = Box::pin(run_desktop_batch(
+                        context.tools.clone(),
+                        tool_calls,
+                        cancel.clone(),
+                        Arc::clone(context.display),
+                    ));
                     desktop.batch = Some(DesktopBatch {
                         assistant: Some(assistant),
                         cancel,
-                        task,
+                        work,
                     });
                 }
             }
+            context.display.update_working_footer(&voice_footer(
+                context.session,
+                context.model_name,
+                context.allow_git_writes,
+            ));
             desktop.maybe_respond(context.client).await?;
         }
         RealtimeEvent::AssistantTranscript(transcript)
             if !desktop.blocked && !transcript.trim().is_empty() =>
         {
-            println!("Agent: {}", transcript.trim());
+            context
+                .display
+                .render_plain_text(&format!("Agent: {}\n", transcript.trim()));
             context
                 .session
                 .messages
@@ -766,17 +794,14 @@ async fn run_desktop_batch(
     tools: ToolRegistry,
     calls: Vec<ToolCall>,
     token: CancellationToken,
+    display: Arc<TerminalDisplay>,
 ) -> Vec<ToolResult> {
     let mut results = Vec::with_capacity(calls.len());
     for call in calls {
         if token.is_cancelled() {
             results.push(skipped_call(call));
         } else {
-            results.push(
-                tools
-                    .execute_cancellable(call.id, &call.name, call.arguments, &token)
-                    .await,
-            );
+            results.push(run_voice_tool(&tools, &display, call, &token).await);
         }
     }
     results
@@ -803,14 +828,15 @@ impl CtrlCExitTrap {
     fn spawn(session_id: String) -> Self {
         let handle = tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
-            eprintln!("\nending voice session");
-
             // The normal talk loop also handles Ctrl-C so it can close audio and the
             // websocket cleanly. If a driver or tool is stuck, do not leave the user
             // trapped in raw terminal mode indefinitely.
             tokio::time::sleep(CTRL_C_FORCE_EXIT_TIMEOUT).await;
             crate::cli::restore_terminal_mode();
-            println!("sessionId: {session_id}");
+            if std::io::stdout().is_terminal() {
+                print!("\x1b[0m\x1b[?25h");
+            }
+            println!("\nending voice session\nsessionId: {session_id}");
             let _ = std::io::Write::flush(&mut std::io::stdout());
             std::process::exit(ctrl_c_exit_code());
         });
@@ -834,30 +860,47 @@ struct VoiceControlWatcher {
 }
 
 impl VoiceControlWatcher {
-    fn spawn(tx: mpsc::UnboundedSender<VoiceControlEvent>) -> Self {
+    fn spawn(
+        tx: mpsc::UnboundedSender<VoiceControlEvent>,
+        active_cancellation: Arc<Mutex<CancellationToken>>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let handle = std::io::stdin().is_terminal().then(|| {
             let stop_watcher = Arc::clone(&stop);
             tokio::task::spawn_blocking(move || {
                 while !stop_watcher.load(Ordering::SeqCst) {
-                    match event::poll(Duration::from_millis(50)) {
-                        Ok(true) => match event::read() {
-                            Ok(Event::Key(key))
-                                if is_exit_key(key.code, key.modifiers, key.kind) =>
-                            {
-                                let _ = tx.send(VoiceControlEvent::Exit);
-                                break;
-                            }
-                            Ok(Event::Key(key))
-                                if is_toggle_text_key(key.code, key.modifiers, key.kind) =>
-                            {
-                                let _ = tx.send(VoiceControlEvent::ToggleText);
-                                break;
-                            }
-                            Ok(_) => {}
-                            Err(_) => break,
-                        },
-                        Ok(false) => {}
+                    let next_event = {
+                        let _input = crate::display::TERMINAL_INPUT
+                            .lock()
+                            .expect("terminal input lock");
+                        match event::poll(Duration::from_millis(20)) {
+                            Ok(true) => event::read().map(Some),
+                            Ok(false) => Ok(None),
+                            Err(err) => Err(err),
+                        }
+                    };
+                    match next_event {
+                        Ok(Some(Event::Key(key)))
+                            if is_exit_key(key.code, key.modifiers, key.kind) =>
+                        {
+                            let _ = tx.send(VoiceControlEvent::Exit);
+                            break;
+                        }
+                        Ok(Some(Event::Key(key)))
+                            if is_toggle_text_key(key.code, key.modifiers, key.kind) =>
+                        {
+                            let _ = tx.send(VoiceControlEvent::ToggleText);
+                            break;
+                        }
+                        Ok(Some(Event::Key(key)))
+                            if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press =>
+                        {
+                            active_cancellation
+                                .lock()
+                                .expect("voice cancellation lock")
+                                .cancel();
+                        }
+                        Ok(_) => {}
                         Err(_) => break,
                     }
                 }
@@ -886,8 +929,8 @@ fn is_toggle_text_key(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind
         && kind == KeyEventKind::Press
 }
 
-fn print_status(status: &str) {
-    println!("\n[{status}]");
+fn print_status(display: &TerminalDisplay, status: &str) {
+    display.render_plain_text(&format!("\n[{status}]\n"));
 }
 
 fn assistant_message(
@@ -930,11 +973,8 @@ fn attach_usage_to_latest_voice_assistant(
         .push(assistant_message(String::new(), Some(usage), model_name));
 }
 
-fn print_cost_and_context(session: &Session, model_name: &str, allow_git_writes: bool) {
-    println!(
-        "\n{}",
-        format_cost_and_context_line(&session.messages, model_name, allow_git_writes)
-    );
+fn voice_footer(session: &Session, model_name: &str, allow_git_writes: bool) -> String {
+    format_cost_and_context_line(&session.messages, model_name, allow_git_writes)
 }
 
 fn is_benign_realtime_error(message: &str) -> bool {
@@ -964,18 +1004,13 @@ async fn handle_tool_calls(
         }));
 
     for call in tool_calls {
-        context.display.render_tool_start(&call);
-
-        let result = context
-            .tools
-            .execute_cancellable(
-                call.id.clone(),
-                &call.name,
-                call.arguments.clone(),
-                context.cancellation_token,
-            )
-            .await;
-        context.display.render_tool_result(&result);
+        let result = run_voice_tool(
+            context.tools,
+            context.display,
+            call,
+            context.cancellation_token,
+        )
+        .await;
         if context.cancellation_token.is_cancelled() {
             return Ok(());
         }
@@ -986,6 +1021,32 @@ async fn handle_tool_calls(
     context.store.save(context.session)?;
     context.client.create_response().await?;
     Ok(())
+}
+
+async fn run_voice_tool(
+    tools: &ToolRegistry,
+    display: &TerminalDisplay,
+    call: ToolCall,
+    cancel: &CancellationToken,
+) -> ToolResult {
+    display.render_tool_start(&call);
+    let work = tools.execute_cancellable(call.id, &call.name, call.arguments, cancel);
+    tokio::pin!(work);
+    let animate = display.live_enabled() && std::io::stdout().is_terminal();
+    let mut tick = tokio::time::interval(crate::cli::SPINNER_UPDATE_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut frame = 0;
+    let result = loop {
+        tokio::select! {
+            result = &mut work => break result,
+            _ = tick.tick(), if animate => {
+                frame += 1;
+                display.update_spinner(frame);
+            }
+        }
+    };
+    display.render_tool_result(&result);
+    result
 }
 
 #[derive(Debug, Default)]
@@ -1126,35 +1187,29 @@ mod tests {
     async fn desktop_interruption_cancels_work_and_skips_queued_actions() {
         let cancel = CancellationToken::new();
         let token = cancel.clone();
-        let ready = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            ready.0.send(()).unwrap();
-            token.cancelled().await;
-            run_desktop_batch(
-                ToolRegistry::new(),
-                vec![ToolCall {
-                    id: "must-not-run".into(),
-                    name: "run_shell_command".into(),
-                    arguments: serde_json::json!({"intent":"test", "cmd":"echo unexpected"}),
-                }],
-                token,
-            )
-            .await
-        });
+        let work = Box::pin(run_desktop_batch(
+            ToolRegistry::new(),
+            vec![ToolCall {
+                id: "must-not-run".into(),
+                name: "run_shell_command".into(),
+                arguments: serde_json::json!({"intent":"test", "cmd":"echo unexpected"}),
+            }],
+            token,
+            Arc::new(TerminalDisplay::new()),
+        ));
         let mut desktop = DesktopVoice {
             batch: Some(DesktopBatch {
                 assistant: None,
                 cancel,
-                task,
+                work,
             }),
             pending: true,
             ..Default::default()
         };
-        ready.1.await.unwrap();
         desktop.interrupt();
         assert!(desktop.blocked);
         assert!(!desktop.pending);
-        let results = (&mut desktop.batch.as_mut().unwrap().task).await.unwrap();
+        let results = desktop.batch.as_mut().unwrap().work.as_mut().await;
         assert_eq!(results[0].status, ToolStatus::Error);
         assert!(results[0].content.contains("not dispatched"));
     }

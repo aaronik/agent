@@ -44,3 +44,29 @@ Automated screen-state regressions live in `tests/display_contract.rs` and use
 `vt100`. They cover scrollback, partial stream chunks/pending wrap, cursor-based
 resizing, Unicode input layout, tiny windows, footer cleanup and long results.
 They complement rather than replace native terminal/reflow checks.
+
+## Realtime voice tool activity
+
+The Unix CLI parity regression runs in `cargo test` without audio hardware or
+network services beyond two loopback mock providers. Run it directly with
+`cargo test --lib text_and_voice_share_the_tool_display_contract`. It checks the
+same live tool/status rows, progress messages, completed panels, and scrollback
+cleanup in both modes, without requiring their prompts or footers to match.
+
+Use a local WebSocket Realtime fixture (`AGENT_REALTIME_URL=ws://127.0.0.1:<port>`
+and a dummy `OPENAI_API_KEY`) with `cargo run -- --talk --model openai:gpt-realtime
+--no-completion-sound --single 'delegate a check'` in the same PTY setup. The CLI
+still needs local audio devices; the fixture can ignore microphone frames and
+return transcripts without sending audio. Set `AGENT_SPAWN_MODEL=mock` and
+`AGENT_MOCK_TURN_DELAY_MS=1500` to make the child row easy to observe.
+
+- On `response.create`, send `response.done` with a `spawn` function call (omit
+  the child model to use the environment override). Check that the parent
+  Running preview and child task/status appear before `function_call_output`.
+- In the next response, issue `communicate` and a delayed `run_shell_command`.
+  Check that progress text and the completed panels remain in scrollback, with
+  one spawn summary and no Running or child status rows left behind.
+- Resize while the child is running. Repeat with `--computer` (no desktop
+  actions necessary) and `AGENT_NO_LIVE=1` (completed output only).
+- Without `--single`, send a delayed shell call, press Esc to cancel, then
+  Ctrl-T. Confirm the text prompt and cursor return cleanly.
