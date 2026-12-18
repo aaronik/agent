@@ -1525,6 +1525,7 @@ async fn computer_is_opt_in_and_rejects_invalid_desktop_calls() {
     }
     assert!(tool.parameters["properties"]["grid"].is_object());
     assert!(tool.description.contains("grid=true"));
+    assert!(tool.parameters.to_string().contains("region_change"));
     assert!(tool.description.contains("same window"));
     let unobserved = registry.execute("no-scope".into(), "computer", json!({
         "action":"press", "bundle_id":"com.example.App", "identifier":"save", "intent":"Check scope"
@@ -1549,6 +1550,9 @@ async fn computer_is_opt_in_and_rejects_invalid_desktop_calls() {
         json!({"action":"key", "bundle_id":"com.apple.finder", "key":"escape", "wait_for":{"bundle_id":"com.apple.finder"}}),
         json!({"action":"key", "bundle_id":"com.apple.finder", "key":"escape", "wait_for":{"bundle_id":"com.apple.finder", "identifier":"cancel", "timeout_ms":10001}}),
         json!({"action":"key", "bundle_id":"com.apple.finder", "key":"escape", "wait_for":{"bundle_id":"com.apple.finder", "role":"AXButton"}}),
+        json!({"action":"screenshot", "wait_for":{"bundle_id":"com.apple.finder", "region_change":{"x":0,"y":0,"width":10,"height":10}}}),
+        json!({"action":"screenshot", "frame":"test", "wait_for":{"bundle_id":"com.apple.finder", "region_change":{"x":0,"y":0,"width":0,"height":10}}}),
+        json!({"action":"screenshot", "frame":"test", "wait_for":{"bundle_id":"com.apple.finder", "window_title":"Desktop", "region_change":{"x":0,"y":0,"width":10,"height":10}}}),
         json!({"action":"screenshot", "grid":"true"}),
         json!({"action":"click", "x":1, "y":2}),
         json!({"action":"click", "x":-1, "y":2, "frame":"test"}),

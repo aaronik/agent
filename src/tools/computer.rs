@@ -43,7 +43,7 @@ pub(super) struct ComputerArgs {
     inspection: Option<String>,
     /// Numeric ID from the same inspection; invalid after input.
     control: Option<u32>,
-    /// Latest screenshot token (click, drag and scroll only); reusable for single left clicks if layout stays put.
+    /// Latest screenshot token. Required for click, drag, scroll and wait_for.region_change.
     frame: Option<String>,
     /// Screenshot only: overlay a pixel grid labeled from the top-left. Defaults to false.
     grid: Option<bool>,
@@ -69,7 +69,7 @@ pub(super) struct ComputerArgs {
     key: Option<String>,
     /// Optional shortcut modifiers: cmd, shift, alt, ctrl.
     modifiers: Option<Vec<Modifier>>,
-    /// After input or open_app, wait for a condition in the expected foreground app's focused window.
+    /// Wait after input/open_app, or observe a region with screenshot without sending input.
     wait_for: Option<WaitFor>,
 }
 
@@ -88,9 +88,27 @@ struct WaitFor {
     label: Option<String>,
     /// With a control selector, also require its reported enabled state to equal this value.
     enabled: Option<bool>,
+    /// Visual alternative to AX conditions. Compare this region to the supplied frame and wait for it to change and settle.
+    region_change: Option<RegionChange>,
     /// Observation time budget in milliseconds, 1–10000. Default: 2500.
     #[schemars(range(min = 1, max = 10000))]
     timeout_ms: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RegionChange {
+    /// Left edge in screenshot pixels.
+    x: u32,
+    /// Top edge in screenshot pixels.
+    y: u32,
+    /// Region width in screenshot pixels (positive).
+    width: u32,
+    /// Region height in screenshot pixels (positive).
+    height: u32,
+    /// How long the changed region must stay still (milliseconds, default 400).
+    #[schemars(range(min = 100, max = 5000))]
+    settle_ms: Option<u32>,
 }
 
 impl WaitFor {
@@ -111,6 +129,24 @@ impl WaitFor {
             (None, Some(role), Some(label)) if valid(role) && valid(label) => true,
             _ => return Err("wait_for control requires either identifier or role + label"),
         };
+        if let Some(region) = &self.region_change {
+            if control || self.window_title.is_some() || self.enabled.is_some() {
+                return Err("wait_for region_change cannot be combined with AX conditions");
+            }
+            if region.width == 0
+                || region.height == 0
+                || region.x.checked_add(region.width).is_none()
+                || region.y.checked_add(region.height).is_none()
+                || region
+                    .settle_ms
+                    .is_some_and(|ms| !(100..=5000).contains(&ms))
+            {
+                return Err(
+                    "wait_for region_change requires a positive rectangle and settle_ms between 100 and 5000",
+                );
+            }
+            return Ok(());
+        }
         if self.window_title.as_deref().is_some_and(|s| !valid(s))
             || (!control && (self.enabled.is_some() || self.window_title.is_none()))
         {
@@ -179,6 +215,43 @@ fn observe_after(
     };
     reply["wait"] = json!({"status":status, "state":state});
     Ok(reply)
+}
+
+struct VisualChange {
+    baseline: String,
+    stable: Option<(String, Duration)>,
+    settle: Duration,
+}
+
+impl VisualChange {
+    fn new(baseline: String, settle: Duration) -> Self {
+        Self {
+            baseline,
+            stable: None,
+            settle,
+        }
+    }
+
+    fn sample(&mut self, hash: &str, elapsed: Duration) -> bool {
+        if hash == self.baseline {
+            self.stable = None;
+        } else if let Some((previous, since)) = &self.stable
+            && previous == hash
+        {
+            return elapsed - *since >= self.settle;
+        } else {
+            self.stable = Some((hash.to_owned(), elapsed));
+        }
+        false
+    }
+}
+
+fn visual_reply(mut reply: Value, status: &str, mut state: Value) -> Value {
+    if let Some(image) = state.as_object_mut().and_then(|state| state.remove("jpeg")) {
+        reply["jpeg"] = image;
+    }
+    reply["wait"] = json!({"status":status, "state":state});
+    reply
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -256,13 +329,21 @@ impl ComputerArgs {
 
     fn validate(&self) -> Result<(), &'static str> {
         if let Some(wait) = &self.wait_for {
-            if matches!(
-                self.action,
-                Action::Status | Action::Apps | Action::Inspect | Action::Screenshot
-            ) {
+            if matches!(self.action, Action::Status | Action::Apps | Action::Inspect) {
                 return Err("wait_for is only supported for input actions and open_app");
             }
             wait.validate()?;
+            if wait.region_change.is_some() {
+                if self.frame.as_deref().is_none_or(str::is_empty)
+                    || matches!(self.action, Action::OpenApp)
+                {
+                    return Err(
+                        "wait_for region_change requires a recent frame and input or screenshot",
+                    );
+                }
+            } else if matches!(self.action, Action::Screenshot) {
+                return Err("screenshot wait_for requires region_change");
+            }
         }
         if self.grid.is_some() && !matches!(self.action, Action::Screenshot) {
             return Err("grid is only supported for screenshot");
@@ -448,6 +529,41 @@ impl Computer {
             if let Some(fields) = arguments.as_object_mut() {
                 fields.remove("wait_for");
             }
+            let visual = args
+                .wait_for
+                .as_ref()
+                .and_then(|wait| wait.region_change.as_ref().map(|region| (wait, region)));
+            if let Some((wait, region)) = visual {
+                let baseline = native.execute(
+                    &json!({"action":"visual_begin", "bundle_id":wait.bundle_id,
+                    "frame":args.frame, "region":region}),
+                    &cancel,
+                )?;
+                let baseline = baseline["hash"]
+                    .as_str()
+                    .ok_or("missing visual wait baseline")?;
+                let mut change = VisualChange::new(
+                    baseline.to_owned(),
+                    Duration::from_millis(region.settle_ms.unwrap_or(400).into()),
+                );
+                let result = (|| {
+                    let reply = if matches!(args.action, Action::Screenshot) {
+                        json!({})
+                    } else {
+                        native.execute(&arguments, &cancel)?
+                    };
+                    native.visual_wait(
+                        reply,
+                        wait,
+                        &mut change,
+                        args.grid.unwrap_or(false),
+                        &cancel,
+                    )
+                })();
+                // Release any retained sample, even when the input or observation failed.
+                let _ = native.execute(&json!({"action":"visual_end"}), &CancellationToken::new());
+                return read_reply(result?);
+            }
             let mut reply = native.execute(&arguments, &cancel)?;
             if let Some(wait) = &args.wait_for {
                 native.observed = Value::Null;
@@ -490,6 +606,63 @@ impl Drop for Native {
 }
 
 impl Native {
+    fn visual_wait(
+        &mut self,
+        reply: Value,
+        wait: &WaitFor,
+        change: &mut VisualChange,
+        grid: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
+        let start = Instant::now();
+        let budget = Duration::from_millis(wait.timeout_ms.unwrap_or(2500).into());
+        let mut status = "timed_out";
+        let mut observation_error = None;
+        loop {
+            let remaining = budget.saturating_sub(start.elapsed());
+            if cancel.is_cancelled() {
+                return Err("computer call cancelled; observe before retrying input".into());
+            }
+            if remaining.is_zero() {
+                break;
+            }
+            let probe =
+                json!({"action":"visual_sample", "timeout_ms":remaining.as_millis().max(1)});
+            match self.execute(&probe, cancel) {
+                Ok(sample) => {
+                    observation_error = None;
+                    if sample["hash"]
+                        .as_str()
+                        .is_some_and(|hash| change.sample(hash, start.elapsed()))
+                    {
+                        status = "matched";
+                        break;
+                    }
+                }
+                Err(error) => {
+                    observation_error = Some(error);
+                    break;
+                }
+            }
+            std::thread::sleep(
+                Duration::from_millis(65).min(budget.saturating_sub(start.elapsed())),
+            );
+        }
+        if cancel.is_cancelled() {
+            return Err("computer call cancelled; observe before retrying input".into());
+        }
+        let mut state = self
+            .execute(&json!({"action":"visual_finish", "grid":grid}), cancel)
+            .unwrap_or_else(|error| {
+                status = "timed_out";
+                json!({"observation_error": observation_error.as_ref().unwrap_or(&error)})
+            });
+        if let Some(error) = observation_error {
+            state["observation_error"] = json!(error);
+        }
+        Ok(visual_reply(reply, status, state))
+    }
+
     fn execute(&mut self, arguments: &Value, cancel: &CancellationToken) -> Result<Value, String> {
         let input = CString::new(arguments.to_string()).map_err(|_| "invalid computer JSON")?;
         extern "C" fn cancelled(context: *const c_void) -> bool {
@@ -568,6 +741,34 @@ mod tests {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         serde_json::from_value(input).unwrap()
+    }
+
+    #[test]
+    fn visual_wait_requires_a_persistent_change_before_matching() {
+        let mut wait = VisualChange::new("original".into(), Duration::from_millis(250));
+        let mut sample = |hash, ms| wait.sample(hash, Duration::from_millis(ms));
+        assert!(!sample("original", 0));
+        assert!(!sample("transient", 100));
+        assert!(!sample("original", 400));
+        assert!(!sample("animation", 500));
+        assert!(!sample("settled", 650));
+        assert!(!sample("settled", 899));
+        assert!(sample("settled", 900));
+    }
+
+    #[test]
+    fn visual_wait_delivers_image_and_next_coordinate_frame() {
+        let (content, image) = read_reply(visual_reply(
+            json!({"dispatched":true}),
+            "matched",
+            json!({"frame":"next", "width":1600, "jpeg":"aGVsbG8="}),
+        ))
+        .unwrap();
+        let result: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(result["wait"]["state"]["frame"], "next");
+        assert_eq!(result["dispatched"], true);
+        assert!(!content.contains("aGVsbG8="));
+        assert_eq!(image.unwrap().data, "aGVsbG8=");
     }
 
     #[test]

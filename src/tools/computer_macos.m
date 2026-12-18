@@ -3,6 +3,7 @@
 #import <ImageIO/ImageIO.h>
 #import <CoreText/CoreText.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -21,6 +22,14 @@ typedef bool (*CancelCheck)(const void *);
 @property(nonatomic) CGRect displayBounds;
 @property(nonatomic) size_t width;
 @property(nonatomic) size_t height;
+@property(nonatomic, strong) id frameImage;
+@property(nonatomic, strong) id visualImage;
+@property(nonatomic) CGRect visualRegion;
+@property(nonatomic) CGRect visualBounds;
+@property(nonatomic) CGDirectDisplayID visualDisplay;
+@property(nonatomic) pid_t visualPID;
+@property(nonatomic) size_t visualWidth;
+@property(nonatomic) size_t visualHeight;
 @end
 @implementation AgentComputer
 @end
@@ -127,9 +136,14 @@ static void clearInspection(AgentComputer *computer) {
     computer.controls = nil;
 }
 
+static void clearFrame(AgentComputer *computer) {
+    computer.frame = nil;
+    computer.frameImage = nil;
+}
+
 static void clearSnapshots(AgentComputer *computer) {
     clearInspection(computer);
-    computer.frame = nil;
+    clearFrame(computer);
 }
 
 static bool matchesToken(id token, NSString *current) {
@@ -195,12 +209,51 @@ static CGImageRef createGridImage(CGImageRef image) CF_RETURNS_RETAINED {
     return annotated;
 }
 
-// A one-shot backend. A future stream can supply the same encoded-frame result.
+static NSDictionary *encodeFrame(AgentComputer *computer, CGImageRef image, bool grid,
+                                 pid_t pid, CGDirectDisplayID display, CGRect bounds) {
+    CGImageRef annotated = grid ? createGridImage(image) : NULL;
+    if (grid && !annotated) return fail(@"could not draw screenshot coordinate grid");
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef encoder = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, NULL);
+    bool encoded = false;
+    if (encoder) {
+        NSDictionary *options = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.83};
+        CGImageDestinationAddImage(encoder, annotated ?: image, (__bridge CFDictionaryRef)options);
+        encoded = CGImageDestinationFinalize(encoder);
+        CFRelease(encoder);
+    }
+    if (annotated) CGImageRelease(annotated);
+    if (!encoded) return fail(@"could not encode the display capture");
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (front.processIdentifier != pid || builtInDisplay() != display || !CGRectEqualToRect(bounds, CGDisplayBounds(display))) {
+        return fail(@"app or display changed during capture; take a new screenshot");
+    }
+    computer.frame = NSUUID.UUID.UUIDString;
+    computer.frameImage = (__bridge id)image;
+    computer.framePID = pid;
+    computer.display = display;
+    computer.displayBounds = bounds;
+    computer.width = CGImageGetWidth(image);
+    computer.height = CGImageGetHeight(image);
+    NSMutableDictionary *result = [@{@"jpeg": [data base64EncodedStringWithOptions:0],
+                                     @"width": @(computer.width), @"height": @(computer.height),
+                                     @"frame": computer.frame, @"display": @"built-in",
+                                     @"frontmost_app": appInfo(front)} mutableCopy];
+    if (grid) result[@"grid"] = @{@"step": @(gridStep), @"label_step": @(gridLabelStep), @"origin": @"top-left"};
+    return result;
+}
+
+// Retain the raw image for pixel comparisons. Encode only the frame sent to the model.
 API_AVAILABLE(macos(14.0))
-static NSDictionary *capture(CGDirectDisplayID displayID, bool grid, CancelCheck cancelled, const void *context) {
+static NSDictionary *capture(CGDirectDisplayID displayID, NSUInteger timeout, CancelCheck cancelled, const void *context) {
     __block NSDictionary *result;
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + timeout * NSEC_PER_MSEC;
     [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) {
+            dispatch_semaphore_signal(ready);
+            return;
+        }
         SCDisplay *display = nil;
         for (SCDisplay *candidate in content.displays) {
             if (candidate.displayID == displayID) { display = candidate; break; }
@@ -218,65 +271,106 @@ static NSDictionary *capture(CGDirectDisplayID displayID, bool grid, CancelCheck
         config.height = (size_t)fmax(1, round(display.height * scale));
         config.showsCursor = NO;
         [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef image, NSError *captureError) {
-            if (image) {
-                CGImageRef annotated = grid ? createGridImage(image) : NULL;
-                if (grid && !annotated) {
-                    result = fail(@"could not draw screenshot coordinate grid");
-                    dispatch_semaphore_signal(ready);
-                    return;
-                }
-                NSMutableData *data = [NSMutableData data];
-                CGImageDestinationRef encoder = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, NULL);
-                if (encoder) {
-                    NSDictionary *options = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.83};
-                    CGImageDestinationAddImage(encoder, annotated ?: image, (__bridge CFDictionaryRef)options);
-                    if (CGImageDestinationFinalize(encoder)) {
-                        result = @{@"jpeg": [data base64EncodedStringWithOptions:0],
-                                   @"width": @(CGImageGetWidth(image)), @"height": @(CGImageGetHeight(image))};
-                    }
-                    CFRelease(encoder);
-                }
-                if (annotated) CGImageRelease(annotated);
-                if (!result) result = fail(@"could not encode the display capture");
-            } else {
-                result = fail(captureError ? [@"ScreenCaptureKit: " stringByAppendingString:captureError.localizedDescription]
-                                           : @"ScreenCaptureKit returned no frame");
-            }
+            result = image ? @{@"image": (__bridge id)image}
+                           : fail(captureError ? [@"ScreenCaptureKit: " stringByAppendingString:captureError.localizedDescription]
+                                               : @"ScreenCaptureKit returned no frame");
             dispatch_semaphore_signal(ready);
         }];
     }];
-    for (int i = 0; i < 80; i++) {
+    for (;;) {
         if (cancelled(context)) return fail(@"computer call cancelled");
-        if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0) return result;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now >= deadline) return fail(@"timed out waiting for ScreenCaptureKit");
+        if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, MIN(deadline - now, 65 * NSEC_PER_MSEC))) == 0) {
+            return result ?: fail(@"timed out waiting for ScreenCaptureKit");
+        }
     }
-    return fail(@"timed out waiting for ScreenCaptureKit");
 }
 
 static NSDictionary *screenshot(AgentComputer *computer, pid_t pid, bool grid, CancelCheck cancelled, const void *context) {
-    computer.frame = nil;
+    clearFrame(computer);
     if (!CGPreflightScreenCaptureAccess()) return fail(@"Screen Recording permission is required; enable it in System Settings → Privacy & Security, then restart the terminal if prompted");
     CGDirectDisplayID display = builtInDisplay();
     if (display == kCGNullDirectDisplay) return fail(@"there is no active built-in display");
     CGRect bounds = CGDisplayBounds(display);
     if (@available(macOS 14.0, *)) {
-        NSMutableDictionary *result = [capture(display, grid, cancelled, context) mutableCopy];
+        NSDictionary *result = capture(display, 8000, cancelled, context);
         if (result[@"error"]) return result;
-        if (frontPID() != pid || !CGRectEqualToRect(bounds, CGDisplayBounds(display))) {
-            return fail(@"app or display changed during capture; take a new screenshot");
-        }
-        computer.frame = NSUUID.UUID.UUIDString;
-        computer.framePID = pid;
-        computer.display = display;
-        computer.displayBounds = bounds;
-        computer.width = [result[@"width"] unsignedLongLongValue];
-        computer.height = [result[@"height"] unsignedLongLongValue];
-        result[@"frame"] = computer.frame;
-        result[@"display"] = @"built-in";
-        if (grid) result[@"grid"] = @{@"step": @(gridStep), @"label_step": @(gridLabelStep), @"origin": @"top-left"};
-        result[@"frontmost_app"] = appInfo(NSWorkspace.sharedWorkspace.frontmostApplication);
-        return result;
+        return encodeFrame(computer, (__bridge CGImageRef)result[@"image"], grid, pid, display, bounds);
     }
     return fail(@"whole-display screenshots require macOS 14 or later");
+}
+
+static NSString *regionHash(CGImageRef image, CGRect region) {
+    CGImageRef crop = CGImageCreateWithImageInRect(image, region);
+    if (!crop) return nil;
+    size_t width = CGImageGetWidth(crop), height = CGImageGetHeight(crop);
+    CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = color ? CGBitmapContextCreate(NULL, width, height, 8, width * 4,
+                                                     color, (CGBitmapInfo)kCGImageAlphaPremultipliedLast) : NULL;
+    if (color) CGColorSpaceRelease(color);
+    NSMutableData *digest = nil;
+    if (ctx) {
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), crop);
+        digest = [NSMutableData dataWithLength:CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(CGBitmapContextGetData(ctx), (CC_LONG)(width * height * 4), digest.mutableBytes);
+        CGContextRelease(ctx);
+    }
+    CGImageRelease(crop);
+    return [digest base64EncodedStringWithOptions:0];
+}
+
+static NSDictionary *visualObservation(AgentComputer *computer, NSString *action, NSDictionary *args,
+                                        NSRunningApplication *front, CancelCheck cancelled, const void *context) {
+    pid_t pid = front.processIdentifier;
+    CGDirectDisplayID display = builtInDisplay();
+    CGRect bounds = display == kCGNullDirectDisplay ? CGRectZero : CGDisplayBounds(display);
+    if ([action isEqual:@"visual_begin"]) {
+        if (![front.bundleIdentifier isEqual:args[@"bundle_id"]] || pid != computer.framePID || display != computer.display ||
+            !CGRectEqualToRect(bounds, computer.displayBounds) || !matchesToken(args[@"frame"], computer.frame)) {
+            return fail(@"visual wait requires the latest frame in the expected foreground app and display");
+        }
+        if (!CGPreflightScreenCaptureAccess()) {
+            return fail(@"Screen Recording permission is required for a visual wait");
+        }
+        NSDictionary *r = args[@"region"];
+        CGRect region = CGRectMake([r[@"x"] doubleValue], [r[@"y"] doubleValue], [r[@"width"] doubleValue], [r[@"height"] doubleValue]);
+        if (!CGRectContainsRect(CGRectMake(0, 0, computer.width, computer.height), region)) {
+            return fail(@"visual wait region falls outside the screenshot");
+        }
+        NSString *hash = regionHash((__bridge CGImageRef)computer.frameImage, region);
+        if (!hash) return fail(@"could not sample visual wait baseline");
+        computer.visualRegion = region;
+        computer.visualPID = pid;
+        computer.visualDisplay = display;
+        computer.visualBounds = bounds;
+        computer.visualWidth = computer.width;
+        computer.visualHeight = computer.height;
+        return @{@"hash": hash};
+    }
+    clearFrame(computer);
+    if (pid != computer.visualPID || display != computer.visualDisplay || !CGRectEqualToRect(bounds, computer.visualBounds)) {
+        return fail(@"foreground app or display changed during visual wait");
+    }
+    if ([action isEqual:@"visual_finish"]) {
+        if (!computer.visualImage) return fail(@"no fresh screenshot during visual wait");
+        return encodeFrame(computer, (__bridge CGImageRef)computer.visualImage, [args[@"grid"] isEqual:@YES], pid, display, bounds);
+    }
+    if (@available(macOS 14.0, *)) {
+        NSDictionary *result = capture(display, [args[@"timeout_ms"] unsignedIntegerValue], cancelled, context);
+        if (result[@"error"]) return result;
+        CGImageRef image = (__bridge CGImageRef)result[@"image"];
+        if (frontPID() != pid || builtInDisplay() != display || !CGRectEqualToRect(bounds, CGDisplayBounds(display)) ||
+            CGImageGetWidth(image) != computer.visualWidth || CGImageGetHeight(image) != computer.visualHeight) {
+            return fail(@"app or display changed during visual capture");
+        }
+        NSString *hash = regionHash(image, computer.visualRegion);
+        if (!hash) return fail(@"could not sample visual wait region");
+        computer.visualImage = result[@"image"];
+        return @{@"hash": hash};
+    }
+    return fail(@"visual waits require macOS 14 or later");
 }
 
 static NSArray *actionNames(AXUIElementRef control) {
@@ -504,6 +598,11 @@ static NSDictionary *run(AgentComputer *computer, NSDictionary *args, CancelChec
         clearSnapshots(computer);
         return openApp(args[@"bundle_id"], cancelled, context);
     }
+    if ([action isEqual:@"visual_end"]) {
+        computer.visualImage = nil;
+        return @{};
+    }
+    if ([action hasPrefix:@"visual_"]) return visualObservation(computer, action, args, front, cancelled, context);
     if ([action isEqualToString:@"screenshot"]) return screenshot(computer, pid, [args[@"grid"] isEqual:@YES], cancelled, context);
     bool waitProbe = [action isEqualToString:@"wait_probe"];
     if (waitProbe) {
@@ -518,7 +617,7 @@ static NSDictionary *run(AgentComputer *computer, NSDictionary *args, CancelChec
             && CGRectEqualToRect(CGDisplayBounds(computer.display), computer.displayBounds);
         NSUInteger x = [args[@"x"] unsignedIntegerValue], y = [args[@"y"] unsignedIntegerValue];
         NSUInteger toX = [args[@"to_x"] unsignedIntegerValue], toY = [args[@"to_y"] unsignedIntegerValue];
-        if (!sameScope) computer.frame = nil;
+        if (!sameScope) clearFrame(computer);
         if (!matchesToken(args[@"frame"], computer.frame)) return fail(@"stale frame, foreground app or display changed; take a new screenshot");
         if (x >= computer.width || y >= computer.height || ([action isEqual:@"drag"] && (toX >= computer.width || toY >= computer.height))) return fail(@"point falls outside the screenshot");
         if (!CGPreflightPostEventAccess()) return fail(@"macOS has not granted permission to post input events (check Accessibility settings)");
@@ -529,9 +628,9 @@ static NSDictionary *run(AgentComputer *computer, NSDictionary *args, CancelChec
         // then place). Other gestures can open menus, scroll or rearrange the UI.
         bool reusable = [action isEqual:@"click"] && ![args[@"right_button"] isEqual:@YES]
             && ![args[@"click_count"] isEqual:@2];
-        if (!reusable) computer.frame = nil;
+        if (!reusable) clearFrame(computer);
         if (!pointerEvents(args, point, destination, pid, cancelled, context)) {
-            computer.frame = nil;
+            clearFrame(computer);
             return fail(@"pointer action interrupted or foreground changed; observe before retrying");
         }
         return @{@"action": action, @"dispatched": @YES};

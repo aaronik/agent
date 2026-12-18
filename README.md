@@ -51,6 +51,14 @@ For a predictable result, combine an action with AX verification. For example, i
 
 `wait_for` checks the expected app's focused window for an exact `window_title`, a control exposed by AX (`identifier` or `role` + `label`, optionally `enabled`), or both. It returns `wait.status` (`matched` or `timed_out`) and the latest `wait.state`, including an inspection token when available. It checks the resulting state, even if it was already true; it never repeats the input. AX scans are bounded and can omit controls in large trees. An in-progress scan can finish after the wait budget. A timeout is not proof that the input failed.
 
+When the result is visible but not exposed through AX (a canvas, for example), pass `wait_for.region_change` instead of an AX condition. Use a rectangle in the latest screenshot’s pixel coordinates and pass its `frame` token. The tool compares against that screenshot before dispatching input, samples only the selected rectangle for changes, then returns the latest whole-display screenshot and a new `wait.state.frame` on match or timeout when a fresh frame is available.
+
+```json
+{"action":"drag","frame":"<latest frame>","x":320,"y":695,"to_x":320,"to_y":557,"wait_for":{"bundle_id":"com.google.Chrome","region_change":{"x":40,"y":275,"width":70,"height":70,"settle_ms":250},"timeout_ms":2500},"intent":"Move a piece and watch a square affected by the reply"}
+```
+
+Choose a region that changes for the expected result, not just for your own input. If both updates affect the same region, use a longer `settle_ms` (default 400 ms) or make a second, observation-only call with `action: "screenshot"`, the returned frame, and the same visual condition. A pixel change does not prove a specific event happened. Exclude unrelated animation and blinking cursors. Visual waits require screen recording permission and stop if the foreground app or display changes.
+
 **Privacy:** The model can see anything visible on the built-in display, including notifications and other apps. Screenshots are saved in the conversation, but only the latest computer screenshot is kept in model context. Close or hide sensitive material before using the feature. The opt-in lasts only for this process and is not passed to subagents.
 
 ## Subagent activity
