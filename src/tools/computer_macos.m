@@ -398,10 +398,10 @@ static NSDictionary *inspect(AgentComputer *computer, AXUIElementRef app, id roo
     NSMutableArray *rows = [NSMutableArray array];
     CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 1.2;
     // Internal scans need uniqueness across the tree, not just the first page of rows.
-    NSUInteger limit = selectorScan ? 512 : 120;
+    NSUInteger limit = selectorScan ? 512 : 192;
     NSUInteger cursor = 0;
     bool truncated = false;
-    while (cursor < queue.count && (selectorScan || rows.count < 50) && CFAbsoluteTimeGetCurrent() < deadline) {
+    while (cursor < queue.count && (selectorScan || rows.count < 96) && CFAbsoluteTimeGetCurrent() < deadline) {
         if (cancelled(context)) return fail(@"computer call cancelled");
         id node = queue[cursor++];
         AXUIElementRef ref = element(node);
@@ -606,7 +606,7 @@ static NSDictionary *run(AgentComputer *computer, NSDictionary *args, CancelChec
     if ([action isEqualToString:@"screenshot"]) return screenshot(computer, pid, [args[@"grid"] isEqual:@YES], cancelled, context);
     bool waitProbe = [action isEqualToString:@"wait_probe"];
     if (waitProbe) {
-        clearSnapshots(computer);
+        clearInspection(computer);
         if (![front.bundleIdentifier isEqual:args[@"bundle_id"]]) {
             return @{@"frontmost_app": front ? appInfo(front) : NSNull.null, @"reason": @"different_foreground_app"};
         }
@@ -663,7 +663,7 @@ static NSDictionary *run(AgentComputer *computer, NSDictionary *args, CancelChec
         id control = valid ? computer.controls[index - 1] : nil;
         bool menu = computer.menuBar;
         clearSnapshots(computer);
-        if (!control) return fail(@"stale or unknown control; inspect again");
+        if (!control) return fail(@"control numbers expire after input; use press with bundle_id and the exact label from inspect (omit control and inspection), or inspect for a fresh number");
         AXUIElementRef ref = element(control);
         id enabled = attribute(ref, kAXEnabledAttribute);
         if (args[@"identifier"] && ![attribute(ref, kAXIdentifierAttribute) isEqual:args[@"identifier"]]) return fail(@"control identifier changed before press");
@@ -676,7 +676,7 @@ static NSDictionary *run(AgentComputer *computer, NSDictionary *args, CancelChec
         AXError error = AXUIElementPerformAction(ref, kAXPressAction);
         if (error != kAXErrorSuccess) return fail([NSString stringWithFormat:@"Accessibility press did not confirm success (error %d); inspect before retrying", error]);
     } else {
-        clearSnapshots(computer);
+        clearInspection(computer);
         if (![front.bundleIdentifier isEqual:args[@"bundle_id"]]) return fail(@"Foreground application differs from bundle_id; check status");
         if ([action isEqualToString:@"type"]) {
             id focus = attribute(app, kAXFocusedUIElementAttribute);

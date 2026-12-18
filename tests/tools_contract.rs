@@ -1546,7 +1546,9 @@ async fn computer_is_opt_in_and_rejects_invalid_desktop_calls() {
 
     for input in [
         json!({"action":"status", "grid":true}),
-        json!({"action":"inspect", "wait_for":{"bundle_id":"com.apple.finder", "window_title":"Desktop"}}),
+        json!({"action":"inspect", "menu_bar":true, "wait_for":{"bundle_id":"com.apple.finder", "window_title":"Desktop"}}),
+        json!({"action":"inspect", "wait_for":{"window_title_contains":"Desktop"}}),
+        json!({"action":"inspect", "bundle_id":"com.apple.finder", "wait_for":{"window_title":"Desktop", "window_title_contains":"Desktop"}}),
         json!({"action":"key", "bundle_id":"com.apple.finder", "key":"escape", "wait_for":{"bundle_id":"com.apple.finder"}}),
         json!({"action":"key", "bundle_id":"com.apple.finder", "key":"escape", "wait_for":{"bundle_id":"com.apple.finder", "identifier":"cancel", "timeout_ms":10001}}),
         json!({"action":"key", "bundle_id":"com.apple.finder", "key":"escape", "wait_for":{"bundle_id":"com.apple.finder", "role":"AXButton"}}),

@@ -35,9 +35,9 @@ pub(super) struct ComputerArgs {
     menu_bar: Option<bool>,
     /// Preferred: exact AXIdentifier (identifier) from the latest inspect, with bundle_id only and matching menu_bar.
     identifier: Option<String>,
-    /// Exact AX role for press together with label and bundle_id.
+    /// Optional AX role to disambiguate an exact press label.
     role: Option<String>,
-    /// Exact, untruncated accessible label from that inspection; role + label must be unique.
+    /// Preferred for press: exact visible AX label from inspect, with bundle_id. No numeric control or inspection needed.
     label: Option<String>,
     /// One-use snapshot token for numeric press only; omit for live selectors.
     inspection: Option<String>,
@@ -69,17 +69,19 @@ pub(super) struct ComputerArgs {
     key: Option<String>,
     /// Optional shortcut modifiers: cmd, shift, alt, ctrl.
     modifiers: Option<Vec<Modifier>>,
-    /// Wait after input/open_app, or observe a region with screenshot without sending input.
+    /// Wait after input/open_app, or wait without sending input using inspect (AX) or screenshot (visual).
     wait_for: Option<WaitFor>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WaitFor {
-    /// Expected foreground app. Never inspect a different app's window.
-    bundle_id: String,
+    /// Expected foreground app. Defaults to the action’s bundle_id; never inspect another app.
+    bundle_id: Option<String>,
     /// Exact, untruncated focused window title. May be combined with a control condition.
     window_title: Option<String>,
+    /// Case-sensitive substring of the focused window title. Use instead of window_title.
+    window_title_contains: Option<String>,
     /// Exact AXIdentifier of a control to observe, not press.
     identifier: Option<String>,
     /// Exact AX role; use together with label instead of identifier.
@@ -112,8 +114,8 @@ struct RegionChange {
 }
 
 impl WaitFor {
-    fn validate(&self) -> Result<(), &'static str> {
-        if !valid_bundle(&self.bundle_id) {
+    fn validate(&self, allow_window_only: bool) -> Result<(), &'static str> {
+        if !self.bundle_id.as_deref().is_some_and(valid_bundle) {
             return Err("wait_for requires a valid expected foreground bundle_id");
         }
         if self
@@ -130,7 +132,11 @@ impl WaitFor {
             _ => return Err("wait_for control requires either identifier or role + label"),
         };
         if let Some(region) = &self.region_change {
-            if control || self.window_title.is_some() || self.enabled.is_some() {
+            if control
+                || self.window_title.is_some()
+                || self.window_title_contains.is_some()
+                || self.enabled.is_some()
+            {
                 return Err("wait_for region_change cannot be combined with AX conditions");
             }
             if region.width == 0
@@ -147,22 +153,46 @@ impl WaitFor {
             }
             return Ok(());
         }
-        if self.window_title.as_deref().is_some_and(|s| !valid(s))
-            || (!control && (self.enabled.is_some() || self.window_title.is_none()))
+        if (self.window_title.is_some() && self.window_title_contains.is_some())
+            || [&self.window_title, &self.window_title_contains]
+                .into_iter()
+                .flatten()
+                .any(|s| !valid(s))
         {
             return Err(
-                "wait_for needs an exact window_title or a control selector; enabled requires a selector",
+                "wait_for requires a nonempty window_title or window_title_contains, not both",
+            );
+        }
+        if !control && self.enabled.is_some() {
+            return Err("wait_for enabled requires a control selector");
+        }
+        if !control
+            && self.window_title.is_none()
+            && self.window_title_contains.is_none()
+            && !allow_window_only
+        {
+            return Err(
+                "input wait_for needs a window title condition or control selector; use inspect to wait for any app window",
             );
         }
         Ok(())
     }
 
     fn matches(&self, state: &Value) -> bool {
-        if state["frontmost_app"]["bundle_id"] != self.bundle_id || state["scope"] != "window" {
+        if state["frontmost_app"]["bundle_id"].as_str() != self.bundle_id.as_deref()
+            || state["scope"] != "window"
+        {
             return false;
         }
         if let Some(title) = &self.window_title
             && (state["title_truncated"] == true || state["title"] != *title)
+        {
+            return false;
+        }
+        if let Some(text) = &self.window_title_contains
+            && !state["title"]
+                .as_str()
+                .is_some_and(|title| title.trim_end_matches('…').contains(text))
         {
             return false;
         }
@@ -195,11 +225,11 @@ fn observe_after(
     let mut state;
     let status = loop {
         if cancel.is_cancelled() {
-            return Err("computer call cancelled after input; observe before retrying".into());
+            return Err("computer call cancelled; verify any input before retrying".into());
         }
         state = probe().unwrap_or_else(|error| json!({"observation_error": error}));
         if cancel.is_cancelled() {
-            return Err("computer call cancelled after input; observe before retrying".into());
+            return Err("computer call cancelled; verify any input before retrying".into());
         }
         if wait.matches(&state) {
             break "matched";
@@ -284,7 +314,7 @@ impl ComputerArgs {
         row["control"].as_u64().ok_or("missing control ID")
     }
 
-    fn check_observation<'a>(&self, observed: &'a Value) -> Result<Option<&'a str>, &'static str> {
+    fn check_observation<'a>(&self, observed: &'a Value) -> Result<&'a Value, &'static str> {
         let scope = if self.menu_bar.unwrap_or(false) {
             "menu_bar"
         } else {
@@ -297,7 +327,7 @@ impl ComputerArgs {
         }
         // The visible page can be partial. Require an observed target here, then
         // establish uniqueness against the complete live tree before dispatch.
-        Ok(self.unique_control(observed)?["identifier"].as_str())
+        self.unique_control(observed)
     }
 
     fn unique_control<'a>(&self, scan: &'a Value) -> Result<&'a Value, &'static str> {
@@ -309,7 +339,7 @@ impl ComputerArgs {
             match &self.identifier {
                 Some(id) => row["identifier"] == *id,
                 None => {
-                    row["role"].as_str() == self.role.as_deref()
+                    self.role.as_deref().is_none_or(|role| row["role"] == role)
                         && row["label"].as_str() == self.label.as_deref()
                         && row["label_truncated"] != true
                 }
@@ -327,15 +357,26 @@ impl ComputerArgs {
         Ok(control)
     }
 
+    fn default_wait_bundle(&mut self) {
+        if let Some(wait) = &mut self.wait_for
+            && wait.bundle_id.is_none()
+        {
+            wait.bundle_id.clone_from(&self.bundle_id);
+        }
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
         if let Some(wait) = &self.wait_for {
-            if matches!(self.action, Action::Status | Action::Apps | Action::Inspect) {
-                return Err("wait_for is only supported for input actions and open_app");
+            if matches!(self.action, Action::Status | Action::Apps) {
+                return Err("wait_for is not supported for status or apps");
             }
-            wait.validate()?;
+            if matches!(self.action, Action::Inspect) && self.menu_bar == Some(true) {
+                return Err("inspect wait_for only supports a focused window, not the menu bar");
+            }
+            wait.validate(matches!(self.action, Action::OpenApp | Action::Inspect))?;
             if wait.region_change.is_some() {
                 if self.frame.as_deref().is_none_or(str::is_empty)
-                    || matches!(self.action, Action::OpenApp)
+                    || matches!(self.action, Action::OpenApp | Action::Inspect)
                 {
                     return Err(
                         "wait_for region_change requires a recent frame and input or screenshot",
@@ -353,7 +394,7 @@ impl ComputerArgs {
             let valid = |s: &String| !s.trim().is_empty() && !s.contains('\0');
             let complete = match (&self.identifier, &self.role, &self.label) {
                 (Some(id), None, None) => valid(id),
-                (None, Some(role), Some(label)) => valid(role) && valid(label),
+                (None, role, Some(label)) => role.as_ref().is_none_or(valid) && valid(label),
                 _ => false,
             };
             if !matches!(self.action, Action::Press)
@@ -363,7 +404,7 @@ impl ComputerArgs {
                 || self.inspection.is_some()
             {
                 return Err(
-                    "selector press requires bundle_id and either identifier or role + label, without control or inspection",
+                    "press by label or identifier requires bundle_id; leave out control and inspection",
                 );
             }
             return Ok(());
@@ -479,8 +520,9 @@ impl Computer {
         if cancellation.is_cancelled() {
             return Err("computer call cancelled".into());
         }
-        let args = serde_json::from_value::<ComputerArgs>(arguments.clone())
+        let mut args = serde_json::from_value::<ComputerArgs>(arguments.clone())
             .map_err(|error| format!("invalid computer arguments: {error}"))?;
+        args.default_wait_bundle();
         args.validate()
             .map_err(|error| format!("invalid computer arguments: {error}"))?;
         let mut native = self
@@ -511,11 +553,25 @@ impl Computer {
             let native = native.as_mut().ok_or("computer is unavailable")?;
             // Resolve and consume the fresh token under one lock; never retry a dispatched press.
             if args.has_selector() {
-                let observed_id = args.check_observation(&native.observed)?.map(str::to_owned);
+                let observed = args.check_observation(&native.observed)?;
+                let observed_id = observed["identifier"].as_str().map(str::to_owned);
+                let observed_role = observed["role"].as_str().map(str::to_owned);
                 let scan_args = json!({"action":"inspect", "menu_bar":args.menu_bar.unwrap_or(false),
                     "bundle_id":args.bundle_id, "selector_scan":true});
                 let scan = native.execute(&scan_args, &cancel)?;
-                arguments["control"] = json!(args.resolve(&scan, observed_id.as_deref())?);
+                let control = args.resolve(&scan, observed_id.as_deref())?;
+                if args.label.is_some() {
+                    let role =
+                        observed_role.ok_or("observed control has no role; inspect again")?;
+                    if !scan["controls"].as_array().is_some_and(|rows| {
+                        rows.iter()
+                            .any(|row| row["control"] == control && row["role"] == role)
+                    }) {
+                        return Err("control role changed since observation; inspect again".into());
+                    }
+                    arguments["role"] = json!(role);
+                }
+                arguments["control"] = json!(control);
                 // Also pin the observed AXIdentifier when the caller used role + label.
                 if let Some(id) = observed_id {
                     arguments["identifier"] = json!(id);
@@ -564,7 +620,11 @@ impl Computer {
                 let _ = native.execute(&json!({"action":"visual_end"}), &CancellationToken::new());
                 return read_reply(result?);
             }
-            let mut reply = native.execute(&arguments, &cancel)?;
+            let mut reply = if observing && args.wait_for.is_some() {
+                json!({"action":"inspect"})
+            } else {
+                native.execute(&arguments, &cancel)?
+            };
             if let Some(wait) = &args.wait_for {
                 native.observed = Value::Null;
                 let probe = json!({"action":"wait_probe", "bundle_id":wait.bundle_id});
@@ -573,8 +633,7 @@ impl Computer {
                 if state["inspection"].is_string() {
                     native.observed = state.clone();
                 }
-            }
-            if observing {
+            } else if observing {
                 native.observed = reply.clone();
             }
             read_reply(reply)
@@ -744,6 +803,36 @@ mod tests {
     }
 
     #[test]
+    fn exact_label_press_uses_the_observed_role_and_rejects_ambiguous_labels() {
+        let args = press(json!({"label":"Next"}));
+        assert!(args.validate().is_ok());
+        let mut observed = json!({"scope":"window", "frontmost_app":{"bundle_id":"com.example.App"},
+            "controls":[{"control":3,"role":"AXButton","label":"Next"}]});
+        let row = args.check_observation(&observed).unwrap();
+        assert_eq!(row["role"], "AXButton");
+        observed["controls"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"control":4,"role":"AXMenuItem","label":"Next"}));
+        assert!(args.check_observation(&observed).is_err());
+    }
+
+    #[test]
+    fn opening_and_waiting_for_an_app_window_does_not_require_a_title() {
+        for call in [
+            json!({"action":"open_app", "bundle_id":"com.example.App", "wait_for":{"bundle_id":"com.example.App"}}),
+            json!({"action":"inspect", "bundle_id":"com.example.App", "wait_for":{"window_title_contains":"Ready"}}),
+        ] {
+            let mut args: ComputerArgs = serde_json::from_value(call).unwrap();
+            args.default_wait_bundle();
+            assert!(args.validate().is_ok());
+            let wait = args.wait_for.unwrap();
+            assert!(!wait.matches(&json!({"frontmost_app":{"bundle_id":"com.example.App"}})));
+            assert!(wait.matches(&json!({"frontmost_app":{"bundle_id":"com.example.App"},"scope":"window","title":"Document — Ready"})));
+        }
+    }
+
+    #[test]
     fn visual_wait_requires_a_persistent_change_before_matching() {
         let mut wait = VisualChange::new("original".into(), Duration::from_millis(250));
         let mut sample = |hash, ms| wait.sample(hash, Duration::from_millis(ms));
@@ -893,7 +982,7 @@ mod tests {
         let mut scan = json!({"truncated":false,"controls":[
             {"control":9,"identifier":"save","role":"AXButton","label":"Save"}
         ]});
-        let expected = args.check_observation(&observed).unwrap();
+        let expected = args.check_observation(&observed).unwrap()["identifier"].as_str();
         assert_eq!(args.resolve(&scan, expected), Ok(9));
         scan["controls"][0]["identifier"] = json!("replacement");
         assert!(args.resolve(&scan, expected).is_err());
@@ -934,7 +1023,7 @@ mod tests {
         for fields in [
             json!({"identifier":"save", "bundle_id":null}),
             json!({"identifier":" "}),
-            json!({"label":"Save"}),
+            json!({"role":"AXButton"}),
             json!({"role":"AXButton", "label":""}),
             json!({"identifier":"save", "control":1, "inspection":"old"}),
             json!({"identifier":"save", "role":"AXButton", "label":"Save"}),
@@ -970,9 +1059,8 @@ mod tests {
         let native = guard.as_mut().unwrap();
         for identifier in ["Five", "Add", "Equals"] {
             let args = press(json!({"bundle_id":app,"identifier":identifier}));
-            let id = args
-                .check_observation(&native.observed)
-                .unwrap()
+            let id = args.check_observation(&native.observed).unwrap()["identifier"]
+                .as_str()
                 .map(str::to_owned);
             let scan = native
                 .execute(
