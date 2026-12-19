@@ -272,6 +272,34 @@ pub async fn run_with_args(args: Args) -> Result<(), Box<dyn Error>> {
     run_with_args_and_prefill(args, None).await
 }
 
+// Own the current session so /new and /resume automatically change what we
+// report. Drop runs for both early `?` returns and unwinding panics.
+struct SessionExitGuard<'a> {
+    session: Session,
+    store: &'a SessionStore,
+    finished: bool,
+}
+
+impl Drop for SessionExitGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let id = &self.session.session_id;
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "\r\nsessionId: {id}");
+        // A turn may already have checkpointed more messages than are in
+        // memory. Only create a missing session, never roll back a checkpoint.
+        if matches!(self.store.session_path(id).try_exists(), Ok(false))
+            && let Err(error) = self.store.save(&self.session)
+        {
+            let _ = writeln!(stderr, "Could not save session: {error}");
+            return;
+        }
+        let _ = writeln!(stderr, "Resume: agent --resume {id}");
+    }
+}
+
 async fn run_with_args_and_prefill(
     args: Args,
     mut prompt_prefill: Option<String>,
@@ -312,7 +340,13 @@ async fn run_with_args_and_prefill(
         !args.single && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut loop_runner: Option<AgentLoop<Box<dyn Provider>>> = None;
     let live_subagent_usages = Arc::new(Mutex::new(Vec::new()));
-    let (mut session, loaded_agents_files) = load_or_create_session_with_files(&args, &store)?;
+    let (session, loaded_agents_files) = load_or_create_session_with_files(&args, &store)?;
+    let mut guard = SessionExitGuard {
+        session,
+        store: &store,
+        finished: false,
+    };
+    let session = &mut guard.session;
     let mut allow_git_writes = session.allow_git_writes || args.allow_git;
     session.allow_git_writes = allow_git_writes;
     session.fast |= args.fast;
@@ -325,7 +359,7 @@ async fn run_with_args_and_prefill(
     );
     session.model = Some(model_name.clone());
     if args.resume.is_some() || args.allow_git || args.fast || args.trim_context {
-        store.save(&session)?;
+        store.save(session)?;
     }
     print_agent_header(&model_name, session.fast);
     println!("sessionId: {}", session.session_id);
@@ -335,8 +369,8 @@ async fn run_with_args_and_prefill(
     if args.resume.is_none() || args.new {
         print_agents_files(&loaded_agents_files);
     }
-    replay_session(&session, &display);
-    show_conversation_title(&session, &display);
+    replay_session(session, &display);
+    show_conversation_title(session, &display);
 
     if args.talk && (!args.images.is_empty() || !args.query.is_empty()) {
         let parsed_input = parse_user_input(&args.query.join(" "), &args.images)?;
@@ -352,7 +386,7 @@ async fn run_with_args_and_prefill(
         };
         display.render_new_message(&user_message);
         session.messages.push(user_message);
-        store.save(&session)?;
+        store.save(session)?;
     }
 
     let mut interaction_mode = if args.talk {
@@ -384,10 +418,10 @@ async fn run_with_args_and_prefill(
     loop {
         if interaction_mode == InteractionMode::Talk && first_input.is_none() {
             // Even an empty or interrupted voice session must be resumable.
-            store.save(&session)?;
+            store.save(session)?;
             let talk_result = crate::voice::session::run_talk_session(
                 &store,
-                &mut session,
+                session,
                 &model_name,
                 &system_prompt(),
                 args.single,
@@ -403,10 +437,7 @@ async fn run_with_args_and_prefill(
                     continue;
                 }
                 Ok(crate::voice::session::TalkSessionExit::Ended) => break,
-                Err(error) => {
-                    println!("sessionId: {}", session.session_id);
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             }
         }
 
@@ -421,7 +452,7 @@ async fn run_with_args_and_prefill(
                 } else {
                     prompt_for_input(
                         &store,
-                        &session,
+                        session,
                         &model_name,
                         allow_git_writes,
                         prompt_prefill.take().as_deref(),
@@ -472,7 +503,7 @@ async fn run_with_args_and_prefill(
                 &user_input,
                 &args,
                 &store,
-                &mut session,
+                session,
                 (&display, &mut monitors),
                 &model_name,
                 &mut allow_git_writes,
@@ -488,7 +519,7 @@ async fn run_with_args_and_prefill(
                     if let Some(task) = title_task.take() {
                         task.abort();
                     }
-                    show_conversation_title(&session, &display);
+                    show_conversation_title(session, &display);
                     loop_runner = None;
                     if args.single {
                         break;
@@ -500,7 +531,7 @@ async fn run_with_args_and_prefill(
                     if let Some(task) = title_task.take() {
                         task.abort();
                     }
-                    show_conversation_title(&session, &display);
+                    show_conversation_title(session, &display);
                     if session.title.is_none()
                         && std::io::stdout().is_terminal()
                         && title_request(&session.messages).is_some()
@@ -512,7 +543,7 @@ async fn run_with_args_and_prefill(
                         ));
                     }
                     session.model = Some(model_name.clone());
-                    store.save(&session)?;
+                    store.save(session)?;
                     loop_runner = None;
                     print_agent_header(&model_name, session.fast);
                     if args.single {
@@ -541,7 +572,7 @@ async fn run_with_args_and_prefill(
             display.render_new_message(&user_message);
         }
         session.messages.push(user_message);
-        store.save(&session)?;
+        store.save(session)?;
         if session.title.is_none() && title_task.is_none() && std::io::stdout().is_terminal() {
             title_task = Some(spawn_conversation_title(
                 session.messages.clone(),
@@ -563,7 +594,7 @@ async fn run_with_args_and_prefill(
         }
         let displayed_monitor_count = Cell::new(monitors.manager.active_count());
         let status_line = format_text_footer(
-            &session,
+            session,
             &session.messages,
             &model_name,
             allow_git_writes,
@@ -590,7 +621,7 @@ async fn run_with_args_and_prefill(
             messages.extend(observed_messages.borrow().iter().cloned());
             let monitor_count = monitors.manager.active_count();
             display.update_working_footer(&format_text_footer_with_live_usage(
-                &session,
+                session,
                 &messages,
                 &model_name,
                 allow_git_writes,
@@ -728,7 +759,6 @@ async fn run_with_args_and_prefill(
                     cancellation_token.cancel();
                     let _ = esc_abort.stop().await;
                     display.finish_turn();
-                    println!("sessionId: {}", session.session_id);
                     return Err("cancelled".into());
                 }
                 }
@@ -754,24 +784,19 @@ async fn run_with_args_and_prefill(
         session.messages.extend(observed_messages.iter().cloned());
         if !observed_messages.is_empty() {
             session.replace_messages(session.messages.clone());
-            store.save(&session)?;
+            store.save(session)?;
         }
 
         if let Some(name) = pending_name_result.take() {
-            record_name_result(&mut session, &store, name, &display)?;
+            record_name_result(session, &store, name, &display)?;
         }
-        finish_conversation_title(&mut title_task, &mut session, &store, &display).await?;
+        finish_conversation_title(&mut title_task, session, &store, &display).await?;
 
         if args.single && !matches!(child_activity_mode.as_deref(), Ok("0" | "1")) {
             // Report settled usage, including billed partial responses, once the
             // live footer is gone and any title usage has been accounted for.
-            let footer = format_text_footer(
-                &session,
-                &session.messages,
-                &model_name,
-                allow_git_writes,
-                0,
-            );
+            let footer =
+                format_text_footer(session, &session.messages, &model_name, allow_git_writes, 0);
             println!("{}", TerminalDisplay::format_standalone_footer(&footer));
         }
 
@@ -806,7 +831,8 @@ async fn run_with_args_and_prefill(
     }
 
     drop(monitors);
-    finish_conversation_title(&mut title_task, &mut session, &store, &display).await?;
+    finish_conversation_title(&mut title_task, session, &store, &display).await?;
+    guard.finished = true;
     Ok(())
 }
 
@@ -1982,7 +2008,7 @@ async fn prompt_for_input(
     );
     seed_line_editor_prefill(&mut line_editor, prefill);
 
-    match line_editor.read_line(&prompt)? {
+    match read_prompt_with_retry(|| line_editor.read_line(&prompt))? {
         Signal::Success(input) => Ok(PromptInput::Text(input)),
         Signal::ExternalBreak(draft) => {
             // The editor keeps its draft in memory, but is rebuilt for the next prompt.
@@ -1995,6 +2021,22 @@ async fn prompt_for_input(
         Signal::CtrlC => Err("Interrupted!".into()),
         Signal::CtrlD => Err("Goodbye!".into()),
         _ => Err("unsupported prompt signal".into()),
+    }
+}
+
+fn read_prompt_with_retry(
+    mut read: impl FnMut() -> std::io::Result<Signal>,
+) -> std::io::Result<Signal> {
+    // Crossterm 0.29 reports this specific timeout as Other, not TimedOut.
+    // Retry once in the same editor, preserving the draft and all editor features.
+    const CURSOR_TIMEOUT: &str = "The cursor position could not be read within a normal duration";
+    match read() {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::Other && error.to_string() == CURSOR_TIMEOUT =>
+        {
+            read()
+        }
+        result => result,
     }
 }
 
@@ -3895,6 +3937,58 @@ mod completion_input_tests {
     fn modified_key(code: KeyCode, modifiers: KeyModifiers) -> ReedlineRawEvent {
         ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(code, modifiers)))
             .expect("reedline raw event")
+    }
+
+    #[test]
+    fn panic_guard_preserves_newer_checkpoint_after_session_switch() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_root(home.path().to_owned());
+        let mut checkpoint = Session::new("switched".into(), Vec::new());
+        checkpoint.messages.push(AgentMessage::User {
+            content: "saved".into(),
+        });
+        store.save(&checkpoint).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let mut guard = SessionExitGuard {
+                session: Session::new("initial".into(), Vec::new()),
+                store: &store,
+                finished: false,
+            };
+            guard.session = Session::new("switched".into(), Vec::new());
+            panic!("simulated failure");
+        });
+        assert!(result.is_err());
+        assert!(store.load(Some("initial")).is_err());
+        assert_eq!(store.load(None).unwrap().messages, checkpoint.messages);
+    }
+
+    #[test]
+    fn cursor_timeout_retries_once_then_propagates() {
+        let timeout = || {
+            std::io::Error::other("The cursor position could not be read within a normal duration")
+        };
+        let mut attempts = 0;
+        let result = read_prompt_with_retry(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(timeout())
+            } else {
+                Ok(Signal::Success("draft".into()))
+            }
+        })
+        .unwrap();
+        assert!(matches!(result, Signal::Success(text) if text == "draft"));
+        let mut attempts = 0;
+        let error = read_prompt_with_retry(|| {
+            attempts += 1;
+            Err(timeout())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), timeout().to_string());
+        assert_eq!(attempts, 2);
+        let error =
+            read_prompt_with_retry(|| Err(std::io::Error::other("history failure"))).unwrap_err();
+        assert_eq!(error.to_string(), "history failure");
     }
 
     #[test]

@@ -1254,12 +1254,21 @@ fn interactive_without_tty_returns_actionable_error() {
     let temp_home = tempfile::tempdir().expect("temp home");
 
     let mut cmd = agent_command();
-    cmd.env("HOME", temp_home.path())
+    let failure = cmd
+        .env("HOME", temp_home.path())
         .env_remove("OPENAI_API_KEY")
         .args(["--new", "--model", "mock"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("interactive mode requires a TTY"));
+    let output = failure.get_output();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let id = assert_single_guid_session_id_line(&stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!("sessionId: {id}")), "{stderr}");
+    assert!(stderr.contains(&format!("agent --resume {id}")), "{stderr}");
+    let store = SessionStore::with_root(temp_home.path().join(".agent"));
+    assert_eq!(store.load(Some(&id)).unwrap().session_id, id);
 }
 
 #[test]

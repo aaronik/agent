@@ -259,7 +259,7 @@ impl SessionStore {
         Ok(matches.into_iter().map(|(_, _, _, found)| found).collect())
     }
 
-    fn session_path(&self, session_id: &str) -> PathBuf {
+    pub(crate) fn session_path(&self, session_id: &str) -> PathBuf {
         self.sessions_dir().join(format!("{session_id}.json"))
     }
 }
