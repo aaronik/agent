@@ -7,10 +7,11 @@ use crossterm::event::{
 #[cfg(not(unix))]
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use reedline::{
-    Completer, CompletionResult, DefaultPrompt, EditCommand, EditMode, FileBackedHistory, History,
-    KeyCode, KeyModifiers, Keybindings, ListMenu, MenuBuilder, PromptEditMode, PromptViMode,
-    Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent, SearchDirection, SearchQuery, Signal,
-    Span, Suggestion, Vi, default_vi_insert_keybindings, default_vi_normal_keybindings,
+    Completer, CompletionResult, DefaultPrompt, EditCommand, EditMode, Editor, FileBackedHistory,
+    History, KeyCode, KeyModifiers, Keybindings, ListMenu, Menu, MenuBuilder, MenuEvent, Painter,
+    PromptEditMode, PromptViMode, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent,
+    SearchDirection, SearchQuery, Signal, Span, Suggestion, Vi, default_vi_insert_keybindings,
+    default_vi_normal_keybindings,
 };
 use std::cell::{Cell, RefCell};
 use std::error::Error;
@@ -1984,13 +1985,7 @@ async fn prompt_for_input(
         .use_bracketed_paste(true)
         .with_history(history)
         .with_completer(completer)
-        .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-            ListMenu::default()
-                .with_name(COMPLETION_MENU_NAME)
-                .with_page_size(12)
-                .with_max_entry_lines(1)
-                .with_only_buffer_difference(false),
-        )))
+        .with_menu(ReedlineMenu::EngineCompleter(Box::new(completion_menu())))
         .with_quick_completions(false)
         .with_partial_completions(false)
         .with_edit_mode(Box::new(agent_vi_mode()));
@@ -2888,6 +2883,93 @@ impl Completer for AgentCompleter {
         } else {
             self.complete_filename(prefix, pos)
         })
+    }
+}
+
+fn completion_menu() -> CompletionMenu {
+    CompletionMenu(
+        ListMenu::default()
+            .with_name(COMPLETION_MENU_NAME)
+            .with_page_size(12)
+            .with_max_entry_lines(1)
+            .with_only_buffer_difference(false),
+    )
+}
+
+// Reedline's ListMenu stays active on an empty result and consumes Enter.
+// It refreshes both directly and internally during repaint.
+struct CompletionMenu(ListMenu);
+
+impl CompletionMenu {
+    fn dismiss_if_empty(&mut self) {
+        if self.0.get_values().is_empty() {
+            self.0.menu_event(MenuEvent::Deactivate);
+        }
+    }
+}
+
+impl Menu for CompletionMenu {
+    fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
+        self.0.update_values(editor, completer);
+        self.dismiss_if_empty();
+    }
+
+    fn update_working_details(
+        &mut self,
+        editor: &mut Editor,
+        completer: &mut dyn Completer,
+        painter: &Painter,
+    ) {
+        self.0.update_working_details(editor, completer, painter);
+        self.dismiss_if_empty();
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn indicator(&self) -> &str {
+        self.0.indicator()
+    }
+    fn is_active(&self) -> bool {
+        self.0.is_active()
+    }
+    fn set_active(&mut self, active: bool) {
+        self.0.set_active(active);
+    }
+    fn clear_input(&mut self) {
+        self.0.clear_input();
+    }
+    fn menu_event(&mut self, event: MenuEvent) {
+        self.0.menu_event(event);
+    }
+    fn can_quick_complete(&self) -> bool {
+        self.0.can_quick_complete()
+    }
+    fn can_partially_complete(
+        &mut self,
+        updated: bool,
+        editor: &mut Editor,
+        completer: &mut dyn Completer,
+    ) -> bool {
+        self.0.can_partially_complete(updated, editor, completer)
+    }
+    fn reset_position(&mut self) {
+        self.0.reset_position();
+    }
+    fn replace_in_buffer(&self, editor: &mut Editor) {
+        self.0.replace_in_buffer(editor);
+    }
+    fn menu_required_lines(&self, columns: u16) -> u16 {
+        self.0.menu_required_lines(columns)
+    }
+    fn menu_string(&self, lines: u16, ansi: bool) -> String {
+        self.0.menu_string(lines, ansi)
+    }
+    fn min_rows(&self) -> u16 {
+        self.0.min_rows()
+    }
+    fn get_values(&self) -> &[Suggestion] {
+        self.0.get_values()
     }
 }
 
@@ -4057,9 +4139,33 @@ mod completion_input_tests {
     }
 
     #[test]
-    fn completion_menu_queries_full_buffer_on_activation() {
-        use reedline::{Editor, Menu, MenuEvent};
+    fn completion_menu_closes_when_edits_exhaust_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("example"), "").unwrap();
+        let path = format!("read {}/", dir.path().display());
+        let mut completer = AgentCompleter::new(vec!["/resume".into()]);
+        let mut menu = completion_menu();
+        let mut editor = Editor::default();
+        for prefix in ["/", &path] {
+            for (suffix, event, active) in [
+                ("", MenuEvent::Activate(false), true),
+                ("e", MenuEvent::Edit(false), true),
+                ("ez", MenuEvent::Edit(false), false),
+            ] {
+                let input = format!("{prefix}{suffix}");
+                editor.edit_buffer(
+                    |buffer| buffer.set_buffer(input.clone()),
+                    reedline::UndoBehavior::CreateUndoPoint,
+                );
+                menu.menu_event(event);
+                menu.update_values(&mut editor, &mut completer);
+                assert_eq!(menu.is_active(), active, "input: {input}");
+            }
+        }
+    }
 
+    #[test]
+    fn completion_menu_queries_full_buffer_on_activation() {
         let temp = tempfile::tempdir().expect("temp dir");
         let store = SessionStore::with_root(temp.path().join(".agent"));
         store
@@ -4071,11 +4177,7 @@ mod completion_input_tests {
             ))
             .expect("save session");
         let mut completer = AgentCompleter::new(completion_candidates(&store, &[]));
-        let mut menu = ListMenu::default()
-            .with_name(COMPLETION_MENU_NAME)
-            .with_page_size(12)
-            .with_max_entry_lines(1)
-            .with_only_buffer_difference(false);
+        let mut menu = completion_menu();
         let mut editor = Editor::default();
         editor.edit_buffer(
             |buffer| {
