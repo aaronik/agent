@@ -1987,7 +1987,7 @@ async fn prompt_for_input(
         .with_completer(completer)
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(completion_menu())))
         .with_quick_completions(false)
-        .with_partial_completions(false)
+        .with_partial_completions(true)
         .with_edit_mode(Box::new(agent_vi_mode()));
     set_cursor_style_for_mode(PromptEditMode::Vi(PromptViMode::Insert));
     let prompt = DefaultPrompt::default();
@@ -2887,30 +2887,41 @@ impl Completer for AgentCompleter {
 }
 
 fn completion_menu() -> CompletionMenu {
-    CompletionMenu(
-        ListMenu::default()
+    CompletionMenu {
+        list: ListMenu::default()
             .with_name(COMPLETION_MENU_NAME)
             .with_page_size(12)
             .with_max_entry_lines(1)
             .with_only_buffer_difference(false),
-    )
+        state: CompletionState::Ready,
+    }
 }
 
 // Reedline's ListMenu stays active on an empty result and consumes Enter.
 // It refreshes both directly and internally during repaint.
-struct CompletionMenu(ListMenu);
+struct CompletionMenu {
+    list: ListMenu,
+    state: CompletionState,
+}
+
+enum CompletionState {
+    Opening,
+    NeedsRefresh,
+    Ready,
+}
 
 impl CompletionMenu {
     fn dismiss_if_empty(&mut self) {
-        if self.0.get_values().is_empty() {
-            self.0.menu_event(MenuEvent::Deactivate);
+        if self.list.get_values().is_empty() {
+            self.list.menu_event(MenuEvent::Deactivate);
         }
     }
 }
 
 impl Menu for CompletionMenu {
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
-        self.0.update_values(editor, completer);
+        self.list.update_values(editor, completer);
+        self.state = CompletionState::Ready;
         self.dismiss_if_empty();
     }
 
@@ -2920,56 +2931,89 @@ impl Menu for CompletionMenu {
         completer: &mut dyn Completer,
         painter: &Painter,
     ) {
-        self.0.update_working_details(editor, completer, painter);
+        self.list.update_working_details(editor, completer, painter);
+        self.state = CompletionState::Ready;
         self.dismiss_if_empty();
     }
 
     fn name(&self) -> &str {
-        self.0.name()
+        self.list.name()
     }
     fn indicator(&self) -> &str {
-        self.0.indicator()
+        self.list.indicator()
     }
     fn is_active(&self) -> bool {
-        self.0.is_active()
+        self.list.is_active()
     }
     fn set_active(&mut self, active: bool) {
-        self.0.set_active(active);
+        self.list.set_active(active);
     }
     fn clear_input(&mut self) {
-        self.0.clear_input();
+        self.list.clear_input();
     }
     fn menu_event(&mut self, event: MenuEvent) {
-        self.0.menu_event(event);
+        match event {
+            MenuEvent::Activate(_) => self.state = CompletionState::Opening,
+            MenuEvent::Edit(_) => self.state = CompletionState::NeedsRefresh,
+            // MenuNext is Tab. Its partial completion hook already handled the
+            // selection; don't advance past the first child on repaint.
+            MenuEvent::NextElement => return,
+            _ => {}
+        }
+        self.list.menu_event(event);
     }
     fn can_quick_complete(&self) -> bool {
-        self.0.can_quick_complete()
+        self.list.can_quick_complete()
     }
     fn can_partially_complete(
         &mut self,
-        updated: bool,
+        _updated: bool,
         editor: &mut Editor,
         completer: &mut dyn Completer,
     ) -> bool {
-        self.0.can_partially_complete(updated, editor, completer)
+        // Reedline calls this on activation and before MenuNext. Opening the
+        // menu must never accept a suggestion, even if only one matches.
+        match self.state {
+            CompletionState::Opening => {
+                self.state = CompletionState::NeedsRefresh;
+                return false;
+            }
+            CompletionState::NeedsRefresh => {
+                // Input and Tab can arrive in the same batch before repaint.
+                self.list.reset_position();
+                self.update_values(editor, completer);
+                if !self.is_active() {
+                    return false;
+                }
+            }
+            CompletionState::Ready => {}
+        }
+        self.list.replace_in_buffer(editor);
+        let prefix = &editor.get_buffer()[..editor.line_buffer().insertion_point()];
+        if !prefix.starts_with('/') && prefix.ends_with('/') {
+            self.menu_event(MenuEvent::Edit(false));
+        } else {
+            self.menu_event(MenuEvent::Deactivate);
+        }
+        true
     }
     fn reset_position(&mut self) {
-        self.0.reset_position();
+        self.list.reset_position();
     }
     fn replace_in_buffer(&self, editor: &mut Editor) {
-        self.0.replace_in_buffer(editor);
+        self.list.replace_in_buffer(editor);
     }
     fn menu_required_lines(&self, columns: u16) -> u16 {
-        self.0.menu_required_lines(columns)
+        self.list.menu_required_lines(columns)
     }
     fn menu_string(&self, lines: u16, ansi: bool) -> String {
-        self.0.menu_string(lines, ansi)
+        self.list.menu_string(lines, ansi)
     }
     fn min_rows(&self) -> u16 {
-        self.0.min_rows()
+        self.list.min_rows()
     }
     fn get_values(&self) -> &[Suggestion] {
-        self.0.get_values()
+        self.list.get_values()
     }
 }
 
@@ -3109,7 +3153,7 @@ fn add_completion_keybindings(keybindings: &mut Keybindings) {
     keybindings.add_binding(
         KeyModifiers::NONE,
         KeyCode::Down,
-        ReedlineEvent::UntilFound(vec![ReedlineEvent::MenuNext, ReedlineEvent::Down]),
+        ReedlineEvent::UntilFound(vec![ReedlineEvent::MenuDown, ReedlineEvent::Down]),
     );
     keybindings.add_binding(
         KeyModifiers::NONE,
@@ -4119,12 +4163,37 @@ mod completion_input_tests {
     }
 
     #[test]
+    fn tab_descends_directories_then_accepts_file_and_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("System/Cryptexes")).unwrap();
+        std::fs::write(dir.path().join("System/Cryptexes/App"), "").unwrap();
+        let mut completer = AgentCompleter::from_parts(vec![], None, dir.path().into());
+        let mut menu = completion_menu();
+        let mut editor = Editor::default();
+        editor.edit_buffer(
+            |buffer| buffer.set_buffer("read Sys".into()),
+            reedline::UndoBehavior::CreateUndoPoint,
+        );
+        // Reedline checks partial completion both on opening and on MenuNext.
+        menu.menu_event(MenuEvent::Activate(false));
+        assert!(!menu.can_partially_complete(false, &mut editor, &mut completer));
+        assert_eq!(editor.get_buffer(), "read Sys");
+        for path in ["System/", "System/Cryptexes/", "System/Cryptexes/App"] {
+            menu.update_values(&mut editor, &mut completer);
+            assert!(menu.can_partially_complete(false, &mut editor, &mut completer));
+            menu.menu_event(MenuEvent::NextElement);
+            assert_eq!(editor.get_buffer(), format!("read {path}"));
+            assert_eq!(menu.is_active(), path.ends_with('/'));
+        }
+    }
+
+    #[test]
     fn down_arrow_cycles_completion_menu_when_active() {
         let mut mode = agent_vi_mode();
 
         assert_eq!(
             mode.parse_event(key(KeyCode::Down)),
-            ReedlineEvent::UntilFound(vec![ReedlineEvent::MenuNext, ReedlineEvent::Down])
+            ReedlineEvent::UntilFound(vec![ReedlineEvent::MenuDown, ReedlineEvent::Down])
         );
     }
 
