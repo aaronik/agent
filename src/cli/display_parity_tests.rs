@@ -24,6 +24,7 @@ const PROGRESS: &str = "Continuing the display check";
 const SHELL_INTENT: &str = "Check shell output";
 const RESULT: &str = "SHELL_RESULT";
 const FINISH: &str = "Display check complete";
+const CONTINUATION: &str = "No further checks needed";
 const SPAWN_SUMMARY: &str = "Spawn: 1 done";
 const ROWS: u16 = 24;
 const COLS: u16 = 100;
@@ -63,17 +64,25 @@ async fn text_and_voice_share_the_tool_display_contract() {
     ];
     let text = MockServer::start().await;
     for (needle, response) in [
-        ("function_call_output", json!({"output_text": FINISH})),
+        (
+            "function_call_output",
+            json!({"output_text": format!("{FINISH}\n{CONTINUATION}")}),
+        ),
         ("Check display parity", json!({"output": calls})),
     ] {
+        let mut body = String::new();
+        if needle == "function_call_output" {
+            for delta in [format!("{FINISH}\n"), CONTINUATION.into()] {
+                let event = json!({"type": "response.output_text.delta", "delta": delta});
+                body.push_str(&format!("data: {event}\n\n"));
+            }
+        }
         let event = json!({"type": "response.completed", "response": response});
+        body.push_str(&format!("data: {event}\n\ndata: [DONE]\n\n"));
         Mock::given(matchers::method("POST"))
             .and(matchers::path("/responses"))
             .and(matchers::body_string_contains(needle))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                format!("data: {event}\n\ndata: [DONE]\n\n"),
-                "text/event-stream",
-            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
             .with_priority(if needle == "function_call_output" {
                 1
             } else {
@@ -222,7 +231,7 @@ async fn check_terminal(mode: &str, model: &str, url: &str) {
             if recent.ends_with(b"\x1b[?2026l") && !saw_shell {
                 let screen = terminal.screen().contents();
                 if !saw_spawn
-                    && screen.contains("Running] spawn")
+                    && screen.contains("› Delegate a display check — running")
                     && screen.contains("[Spawn 1/1]")
                     && screen.contains(CHILD_STATUS)
                     && screen.contains(TASK)
@@ -232,7 +241,7 @@ async fn check_terminal(mode: &str, model: &str, url: &str) {
                     release(&agent);
                 }
                 if saw_spawn
-                    && screen.contains("Running] run_shell_command")
+                    && screen.contains(" — running")
                     && screen.contains(SHELL_INTENT)
                     && screen.contains(PROGRESS)
                     && !screen.contains("[Spawn 1/1]")
@@ -275,28 +284,47 @@ async fn check_terminal(mode: &str, model: &str, url: &str) {
             "{mode}: missing {text:?}\n{transcript}"
         );
     }
+    let rows: Vec<_> = transcript.lines().collect();
+    let progress = rows
+        .iter()
+        .position(|row| row.starts_with(PROGRESS))
+        .unwrap();
+    assert_eq!(
+        rows.get(progress.wrapping_sub(1)),
+        Some(&""),
+        "{mode}: {transcript}"
+    );
+    assert_eq!(rows.get(progress + 1), Some(&""), "{mode}: {transcript}");
     assert_eq!(
         transcript.matches(SPAWN_SUMMARY).count(),
         1,
         "{mode}: {transcript}"
     );
-    for tool in ["spawn", "run_shell_command"] {
+    for tool in ["Delegate a display check", SHELL_INTENT] {
         assert_eq!(
             transcript
                 .lines()
-                .filter(|line| line.contains(tool) && line.contains("[OK Done]"))
+                .filter(|line| line.contains(tool) && line.starts_with('✓'))
                 .count(),
             1,
             "{mode}: expected exactly one completed {tool} panel\n{transcript}"
         );
     }
-    assert!(
-        transcript
-            .lines()
-            .any(|line| line.trim_matches(|ch: char| ch.is_whitespace() || ch == '│') == RESULT),
-        "{mode}: shell result missing\n{transcript}"
+    let expected_reply = if mode == "text" {
+        format!("{FINISH}\n{CONTINUATION}")
+    } else {
+        format!("Agent: {FINISH}")
+    };
+    assert_eq!(
+        transcript.matches(FINISH).count(),
+        1,
+        "{mode}: {transcript}"
     );
-    for text in ["Running]", "[Spawn 1/1]", CHILD_STATUS] {
+    assert!(
+        transcript.contains(&format!("  │ {RESULT}\n\n{expected_reply}")),
+        "{mode}: expected one blank line between the tool result and reply\n{transcript}"
+    );
+    for text in [" — running", "[Spawn 1/1]", CHILD_STATUS] {
         assert!(
             !transcript.contains(text),
             "{mode}: leaked {text:?}\n{transcript}"

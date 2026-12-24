@@ -12,8 +12,8 @@ use super::spawn_activity::{Change, SpawnRows};
 use crate::tools::SpawnActivity;
 
 use super::{
-    RESET, SPINNER_FRAMES, char_byte_index, fit_footer_status, truncate_to_width,
-    working_input_preview,
+    CYAN, RESET, SPINNER_FRAMES, ToolEntry, VisualToolStatus, char_byte_index, fit_footer_status,
+    styled, truncate_to_width, working_input_preview,
 };
 
 fn wrap_preview(text: &str, width: usize) -> Vec<String> {
@@ -180,26 +180,25 @@ impl LiveRenderer {
     /// Running calls never enter the terminal's durable transcript. Keep a
     /// stable order and update by ID so overlapping calls complete independently.
     pub fn tool_start(&mut self, call: &crate::agent::ToolCall) -> String {
+        self.tool_start_at(call, None)
+    }
+
+    pub(super) fn tool_start_at(
+        &mut self,
+        call: &crate::agent::ToolCall,
+        time: Option<&str>,
+    ) -> String {
         let mut out = self.clear();
-        let intent = call
-            .arguments
-            .get("intent")
-            .and_then(serde_json::Value::as_str)
-            .filter(|intent| !intent.is_empty());
-        let summary = working_input_preview(&format!(
-            "[> Running] {}{}",
-            call.name,
-            intent
-                .map(|intent| format!("  {intent}"))
-                .unwrap_or_default()
-        ));
-        let args = super::format_args_lines(call, false)
-            .into_iter()
-            .filter(|line| !line.starts_with("intent="))
+        let entry = ToolEntry::new(&call.name, Some(call), None);
+        let summary = entry.heading(VisualToolStatus::Running, false);
+        let metadata = entry.metadata(time, None, None);
+        let details = std::iter::once(metadata)
+            .chain(entry.details(false))
+            .filter(|line| !line.is_empty())
+            .map(|line| format!("  {}", working_input_preview(&line)))
             .collect::<Vec<_>>()
-            .join("  ");
-        let details =
-            (!args.is_empty()).then(|| format!("            {}", working_input_preview(&args)));
+            .join("\n");
+        let details = (!details.is_empty()).then_some(details);
         if let Some((_, preview, old_details)) = self
             .running_tools
             .iter_mut()
@@ -287,7 +286,10 @@ impl LiveRenderer {
             if let Some(details) = details
                 && lines.len() < budget.saturating_sub(usize::from(remaining > 0))
             {
-                let detail_rows = wrap_preview(details, width);
+                let detail_rows: Vec<_> = details
+                    .lines()
+                    .flat_map(|line| wrap_preview(line, width))
+                    .collect();
                 let available = budget - lines.len() - usize::from(remaining > 0);
                 if detail_rows.len() > available {
                     lines.extend(detail_rows.into_iter().take(available));
@@ -303,7 +305,7 @@ impl LiveRenderer {
         if shown < self.running_tools.len() {
             lines.push(truncate_to_width(
                 &format!(
-                    "[> Running] … {} more tools",
+                    "› … {} more tools running",
                     self.running_tools.len() - shown
                 ),
                 width,
@@ -359,10 +361,14 @@ impl LiveRenderer {
         let row = self.terminal.screen().cursor_position().0;
         out.push_str(&format!("{RESET}\x1b[{};1H\x1b[J", row + 2));
         for (index, line) in activity.iter().enumerate() {
-            out.push_str(&format!(
-                "\x1b[{};1H\x1b[36m{line}{RESET}",
-                row + 3 + index as u16
-            ));
+            let line = if let Some(rest) = line.strip_prefix('›') {
+                format!("{}{rest}", styled(CYAN, "›"))
+            } else if line.starts_with("[Spawn ") {
+                styled(CYAN, line)
+            } else {
+                line.clone()
+            };
+            out.push_str(&format!("\x1b[{};1H{line}{RESET}", row + 3 + index as u16));
         }
         out.push_str(&format!(
             "\x1b[{};1H\x1b[2m{}",

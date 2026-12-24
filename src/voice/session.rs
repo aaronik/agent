@@ -533,7 +533,7 @@ async fn handle_realtime_event(
             if !transcript.trim().is_empty() {
                 context
                     .display
-                    .render_plain_text(&format!("Agent: {}\n", transcript.trim()));
+                    .render_plain_text(&format!("\nAgent: {}\n", transcript.trim()));
                 context.session.messages.push(assistant_message(
                     transcript,
                     None,
@@ -769,7 +769,7 @@ async fn handle_desktop_event(
         {
             context
                 .display
-                .render_plain_text(&format!("Agent: {}\n", transcript.trim()));
+                .render_plain_text(&format!("\nAgent: {}\n", transcript.trim()));
             context
                 .session
                 .messages

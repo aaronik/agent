@@ -459,9 +459,9 @@ fn mock_single_turn_executes_tool_and_saves_session() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     let printed_session_id = assert_single_guid_session_id_line(&stdout);
-    assert!(!stdout.contains("[> Running]"));
-    assert_eq!(stdout.matches("[OK Done]").count(), 1);
-    let ok_index = stdout.find("[OK Done]").expect("completed tool panel");
+    assert!(!stdout.contains(" — running"));
+    assert_eq!(stdout.matches("✓").count(), 1);
+    let ok_index = stdout.find("✓").expect("completed tool panel");
     let final_index = stdout
         .find("Tool completed: hi")
         .expect("final assistant response");
@@ -517,7 +517,11 @@ fn submitted_user_message_is_rendered_as_durable_output() {
 
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    assert!(stdout.contains("a unique user message"));
+    assert_eq!(
+        stdout.matches("a unique user message").count(),
+        1,
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -535,7 +539,7 @@ fn submitted_user_message_does_not_print_working_placeholder() {
     assert_single_guid_session_id_line(&stdout);
 
     assert!(!stdout.contains("Working..."));
-    assert!(!stdout.contains("[> Running]"));
+    assert!(!stdout.contains(" — running"));
     assert!(stdout.contains("Tool completed: hi"));
 }
 
@@ -719,24 +723,46 @@ fn model_switch_is_saved_without_another_turn_and_survives_new_session() {
 }
 
 #[test]
-fn resume_replay_shows_tool_commands() {
+fn resume_replay_matches_original_prompt_tool_and_reply() {
     let temp_home = tempfile::tempdir().expect("temp home");
-
-    let mut initial = agent_command();
-    initial
-        .env("HOME", temp_home.path())
-        .args(["--model", "mock", "--single", "run echo hi"])
-        .assert()
-        .success();
-
-    let mut replay = agent_command();
-    replay
-        .env("HOME", temp_home.path())
-        .args(["--model", "mock", "--single", "--resume"])
-        .assert()
-        .success()
-        .stdout(predicates::str::contains("run_shell_command"))
-        .stdout(predicates::str::contains("cmd=echo hi"));
+    let home = temp_home.path().canonicalize().unwrap();
+    let run = |args: &[&str]| {
+        let output = agent_command()
+            .current_dir(&home)
+            .env("HOME", &home)
+            .args(["--model", "mock", "--single"])
+            .args(args)
+            .output()
+            .expect("agent output");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let original = run(&["run echo hi\nnext line"]);
+    let replay = run(&["--resume"]);
+    let prompt = "\n\x1b[92m~\x1b[0m\x1b[96m: \x1b[0m\x1b[37mrun echo hi\x1b[0m\n\x1b[94m::: \x1b[0m\x1b[37mnext line\x1b[0m\n";
+    let reply = "\nTool completed: hi\n";
+    let transcript = |text: &str| {
+        let start = text
+            .find(prompt)
+            .unwrap_or_else(|| panic!("missing prompt: {text}"));
+        let end = text
+            .find(reply)
+            .unwrap_or_else(|| panic!("missing reply: {text}"));
+        text[start..end + reply.len()].to_owned()
+    };
+    let original = transcript(&original);
+    assert!(original.contains("$ echo hi"), "{original}");
+    // The start clock is live-only; all durable content and spacing must match.
+    let (_, metadata) = original.split_once("Shell · ").unwrap();
+    let (clock, _) = metadata.split_once(" · ").unwrap();
+    assert!(
+        chrono::NaiveTime::parse_from_str(clock, "%H:%M:%S").is_ok(),
+        "{clock}"
+    );
+    assert_eq!(
+        transcript(&replay),
+        original.replacen(&format!("Shell · {clock} · "), "Shell · ", 1)
+    );
 }
 
 #[test]
@@ -761,14 +787,18 @@ fn slash_resume_replays_conversation_output() {
         .assert()
         .success();
 
+    let home = temp_home.path().canonicalize().unwrap();
     let mut resume = agent_command();
     resume
-        .env("HOME", temp_home.path())
+        .current_dir(&home)
+        .env("HOME", &home)
         .args(["--model", "mock:other", "--single", "/resume latest"])
         .assert()
         .success()
         .stdout(predicates::str::contains("model: mock\n"))
-        .stdout(predicates::str::contains("run echo hi"))
+        .stdout(predicates::str::contains(
+            "\n\x1b[92m~\x1b[0m\x1b[96m: \x1b[0m\x1b[37mrun echo hi\x1b[0m\n",
+        ))
         .stdout(predicates::str::contains("Tool completed: hi"));
 }
 
@@ -2522,6 +2552,59 @@ async fn missing_final_message_returns_to_interactive_prompt() {
     assert_eq!(prompts, 2, "{output}");
     let screen = terminal.screen().contents();
     assert!(screen.contains("Recovered answer"), "{screen}");
+    let inspect = |terminal: &mut vt100::Parser| {
+        terminal.screen_mut().set_scrollback(usize::MAX);
+        let oldest = terminal.screen().scrollback();
+        let mut lines = Vec::new();
+        let mut palettes = Vec::new();
+        for offset in (0..=oldest).rev() {
+            terminal.screen_mut().set_scrollback(offset);
+            let screen = terminal.screen();
+            let count = if offset == 0 { 24 } else { 1 };
+            for (row, line) in screen.rows(0, 100).take(count).enumerate() {
+                if let Some(path) = line.strip_suffix(": recovery-probe-z19") {
+                    let color = |col| screen.cell(row as u16, col).unwrap().fgcolor();
+                    let colon = unicode_width::UnicodeWidthStr::width(path) as u16;
+                    palettes.push((color(0), color(colon), color(colon + 2)));
+                }
+                if !line.trim().is_empty() {
+                    lines.push(line);
+                }
+            }
+        }
+        assert_eq!(palettes.len(), 1, "{lines:?}");
+        (lines, palettes[0])
+    };
+    let (live_rows, live_palette) = inspect(&mut terminal);
+    assert_eq!(live_palette.0, vt100::Color::Idx(10));
+    let (index, prompt) = live_rows
+        .iter()
+        .enumerate()
+        .find(|(_, line)| line.ends_with(": recovery-probe-z19"))
+        .unwrap();
+    assert!(
+        prompt.starts_with(std::env::current_dir().unwrap().to_string_lossy().as_ref()),
+        "{prompt}"
+    );
+    let exchange = &live_rows[index..index + 2];
+    assert_eq!(exchange[1], "Recovered answer");
+
+    let replay = agent_command()
+        .env("HOME", home.path())
+        .args(["--single", "--resume", &session.session_id])
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    let replay = String::from_utf8(replay.stdout).unwrap();
+    let mut replay_terminal = vt100::Parser::new(24, 100, 100);
+    replay_terminal.process(replay.replace('\n', "\r\n").as_bytes());
+    let (replay_rows, replay_palette) = inspect(&mut replay_terminal);
+    assert!(
+        replay_rows.windows(2).any(|rows| rows == exchange),
+        "{replay}"
+    );
+    assert_eq!(replay_palette, live_palette, "{replay}");
+
     let saved = store.load(Some(&session.session_id)).unwrap();
     let messages = saved
         .messages
@@ -3261,7 +3344,7 @@ async fn subagent_cost_updates_before_spawn_finishes_and_is_not_counted_twice() 
                     settled_total_seen |= live_total_seen
                         && screen.contains("Cost: $0.0600")
                         && screen.contains("Spawn: 2 done")
-                        && !screen.contains("[> Running] spawn");
+                        && !screen.contains(" — running");
                     double_counted |= screen.contains("Cost: $0.1100");
                 }
             }
@@ -3417,7 +3500,7 @@ fn replay_shows_compact_trim_panels_and_preserves_context_accounting() {
             .and(predicates::str::contains("View kept"))
             .and(predicates::str::contains("View discarded"))
             .and(predicates::str::contains("Tool output #1"))
-            .and(predicates::str::contains("manage_tool_output"))
+            .and(predicates::str::contains("Tool context"))
             .and(predicates::str::contains("error: missing semicolon").not()),
     );
     let update = |action: &str, messages_back, kept_text| {

@@ -586,7 +586,7 @@ fn assistant_plain_text_content_is_preserved() {
 }
 
 #[test]
-fn tool_panels_render_without_raw_tool_call_json() {
+fn tool_results_use_a_left_rule_without_raw_tool_call_json() {
     let display = TerminalDisplay::new();
     let rendered = display.format_tool_result(&ToolResult {
         tool_call_id: "call_1".to_string(),
@@ -599,14 +599,92 @@ fn tool_panels_render_without_raw_tool_call_json() {
         images: Vec::new(),
     });
 
-    assert!(rendered.contains("╭─"));
-    assert!(rendered.contains("run_shell_command"));
-    assert!(rendered.contains("[OK Done]"));
-    assert!(rendered.contains("│"));
-    assert!(rendered.contains("hi"));
-    assert!(rendered.contains("╰"));
+    assert_eq!(strip_ansi(&rendered).trim(), "✓ Shell\n  │ hi");
     assert!(!rendered.contains("tool_call_id"));
     assert!(!rendered.contains("\"cmd\""));
+}
+
+#[test]
+fn shell_transcript_puts_intent_first_and_keeps_technical_details() {
+    let display = TerminalDisplay::new();
+    let call = ToolCall {
+        id: "check".into(),
+        name: "run_shell_command".into(),
+        arguments: json!({"intent": "Check working tree", "cmd": "git status --short", "timeout": 10}),
+    };
+    let result = ToolResult {
+        tool_call_id: call.id.clone(),
+        name: call.name.clone(),
+        status: ToolStatus::Success,
+        content: " M notes.txt\n?? draft.txt\n".into(),
+        elapsed_ms: Some(18),
+        subagent_usages: Vec::new(),
+        context_edit: None,
+        images: Vec::new(),
+    };
+    let start = strip_ansi(&display.format_tool_start(&call));
+    assert!(start.contains("› Check working tree — running\n  Shell · "));
+    let done = strip_ansi(&display.format_tool_result_for_call(&result, Some(&call)));
+    assert_eq!(
+        done.trim(),
+        "✓ Check working tree\n  Shell · 18 ms · timeout 10 s\n  $ git status --short\n  │  M notes.txt\n  │ ?? draft.txt"
+    );
+}
+
+#[test]
+fn read_file_keeps_the_resolved_path_when_it_differs_from_the_argument() {
+    let display = TerminalDisplay::new();
+    let call = ToolCall {
+        id: "file".into(),
+        name: "read_file".into(),
+        arguments: json!({"intent": "Read project notes", "path": "~/notes.txt"}),
+    };
+    let result = ToolResult {
+        tool_call_id: call.id.clone(),
+        name: call.name.clone(),
+        status: ToolStatus::Success,
+        content: "[FILE]: /home/user/notes.txt\nA note\n".into(),
+        elapsed_ms: None,
+        subagent_usages: Vec::new(),
+        context_edit: None,
+        images: Vec::new(),
+    };
+    let rendered = strip_ansi(&display.format_tool_result_for_call(&result, Some(&call)));
+    assert_eq!(
+        rendered.trim(),
+        "✓ Read project notes\n  Read file\n  ~/notes.txt\n  │ [FILE]: /home/user/notes.txt\n  │ A note"
+    );
+}
+
+#[test]
+fn browser_snapshot_leads_with_page_title_and_retains_the_full_result() {
+    let display = TerminalDisplay::new();
+    let call = ToolCall {
+        id: "page".into(),
+        name: "browser".into(),
+        arguments: json!({"action": "snapshot", "tab_id": 4}),
+    };
+    let content = json!({"title": "Project notes", "url": "https://example.com/notes", "text": "x".repeat(320)}).to_string();
+    let rendered = display.format_tool_result_for_call(
+        &ToolResult {
+            tool_call_id: call.id.clone(),
+            name: call.name.clone(),
+            status: ToolStatus::Success,
+            content: content.clone(),
+            elapsed_ms: None,
+            subagent_usages: Vec::new(),
+            context_edit: None,
+            images: Vec::new(),
+        },
+        Some(&call),
+    );
+    assert!(
+        strip_ansi(&rendered)
+            .trim_start()
+            .starts_with("✓ Project notes\n  Browser\n  https://example.com/notes")
+    );
+    assert!(rendered.contains("tab_id=4"));
+    assert_eq!(read_linked_text(&rendered, "Open full output"), content);
 }
 
 #[test]
@@ -628,7 +706,7 @@ fn long_tool_output_has_short_preview_and_clickable_complete_file() {
     });
     assert!(rendered.contains("line 1"));
     assert!(rendered.contains("line 2"));
-    assert!(!rendered.contains("line 3\x1b"));
+    assert!(!rendered.contains("line 3"));
     assert!(!rendered.contains("line 25"));
     assert!(rendered.contains("Open full output"));
     let url = rendered
@@ -670,7 +748,7 @@ fn write_file_summarizes_contents_in_running_and_completed_panels() {
         live.tool_start(&call),
         completed.clone(),
     ] {
-        assert!(panel.contains("path=notes.txt"));
+        assert!(panel.contains("notes.txt"));
         assert!(panel.contains("contents=[1300 bytes]"));
         assert!(!panel.contains("payload line"));
     }
@@ -774,7 +852,7 @@ fn search_replace_summarizes_both_payloads_and_keeps_the_linked_diff() {
         images: Vec::new(),
     };
     let done = display.format_tool_result_for_call(&result, Some(&call));
-    assert!(done.contains("path=notes.txt"));
+    assert!(done.contains("notes.txt"));
     assert!(done.contains("old_text=[400 bytes]"));
     assert!(done.contains("new_text=[800 bytes]"));
     assert_eq!(read_linked_text(&done, "Open full output"), diff);
@@ -794,9 +872,12 @@ fn long_communicate_messages_keep_progress_style_and_link_to_full_text() {
         context_edit: None,
         images: Vec::new(),
     });
-    assert!(rendered.contains("first\nsecond"));
+    assert_eq!(
+        strip_ansi(&rendered),
+        "\nfirst\nsecond… (12 ms)\nOpen full output\n\n"
+    );
     assert!(!rendered.contains("hidden tail"));
-    assert!(rendered.contains("12ms"));
+    assert!(rendered.contains("12 ms"));
     assert!(!rendered.contains("╭─"));
     assert_eq!(read_linked_text(&rendered, "Open full output"), content);
 }
@@ -816,8 +897,8 @@ fn communicate_renders_as_progress_text() {
     });
 
     assert!(rendered.contains("working"));
-    assert!(rendered.contains("12ms"));
-    assert!(rendered.ends_with('\n'));
+    assert!(rendered.contains("12 ms"));
+    assert_eq!(strip_ansi(&rendered), "\nworking (12 ms)\n\n");
 }
 
 #[test]
@@ -829,9 +910,9 @@ fn tool_start_panel_summarizes_running_call() {
         arguments: json!({"url": "https://example.com"}),
     });
 
-    assert!(rendered.contains("fetch"));
-    assert!(rendered.contains("[> Running]"));
-    assert!(rendered.contains("url=https://example.com"));
+    assert!(rendered.contains("Fetch"));
+    assert!(rendered.contains(" — running"));
+    assert!(strip_ansi(&rendered).contains("› https://example.com"));
     assert!(has_trigger_time(&strip_ansi(&rendered)));
 }
 
@@ -849,8 +930,8 @@ fn tool_result_panel_shows_elapsed_time() {
         images: Vec::new(),
     });
 
-    assert!(rendered.contains("[OK Done]"));
-    assert!(rendered.contains("1.2s"));
+    assert!(rendered.contains("✓"));
+    assert!(rendered.contains("1.2 s"));
 }
 
 #[test]
@@ -903,8 +984,8 @@ fn read_file_content_with_exit_code_text_still_renders_success() {
         images: Vec::new(),
     });
 
-    assert!(rendered.contains("read_file"));
-    assert!(rendered.contains("[OK Done]"));
+    assert!(strip_ansi(&rendered).contains("✓ ./notes.txt\n  Read file"));
+    assert!(rendered.contains("✓"));
     assert!(rendered.contains("read_file  [ERR Done (7)]  0ms"));
     assert!(rendered.contains("Open full output"));
     let url = rendered
@@ -937,7 +1018,7 @@ fn shell_command_exit_code_marker_still_renders_error() {
         images: Vec::new(),
     });
 
-    assert!(rendered.contains("[ERR Done (7)]"));
+    assert!(strip_ansi(&rendered).contains("× Shell — exit 7\n  │ boom"));
     assert!(!rendered.contains("(exit code: 7)"));
 }
 
@@ -1118,22 +1199,6 @@ fn tool_results_are_append_only_and_do_not_silently_drop_lines() {
 }
 
 #[test]
-fn narrow_panels_fit_terminal_cells_without_losing_unicode_text() {
-    use agent_rs::display::terminal::format_panel_at_width;
-    for width in [8, 16, 40, 80] {
-        let body = vec!["漢字🙂e\u{301}".repeat(10)];
-        let rendered = format_panel_at_width("fetch [OK Done]", &body, width);
-        let plain = strip_ansi(&rendered);
-        assert!(
-            plain.lines().all(|line| line.width() < width),
-            "width {width}: {plain}"
-        );
-        assert_eq!(plain.matches('漢').count(), 10);
-        assert_eq!(plain.matches('🙂').count(), 10);
-    }
-}
-
-#[test]
 fn multiline_cursor_near_the_start_is_visible_even_with_a_long_tail() {
     let mut live = LiveRenderer::new(30, 12);
     live.start("status");
@@ -1250,7 +1315,7 @@ fn running_tools_are_transient_even_across_output_and_footer_growth() {
     };
     feed(&mut terminal, live.tool_start(&call));
     let visible = terminal.screen().contents();
-    assert!(visible.contains("[> Running]"), "{visible}");
+    assert!(visible.contains(" — running"), "{visible}");
     assert!(visible.contains("https://example.com"), "{visible}");
     for i in 0..100 {
         feed(&mut terminal, live.output(&format!("OUTPUT-{i:03}\n")));
@@ -1275,10 +1340,10 @@ fn running_tools_are_transient_even_across_output_and_footer_growth() {
         Some(&call),
     );
     feed(&mut terminal, live.tool_result(&call.id, &done));
-    assert!(terminal.screen().contents().contains("[OK Done]"));
+    assert!(terminal.screen().contents().contains("✓"));
     feed(&mut terminal, live.finish());
     let history = transcript(&mut terminal);
-    assert!(!history.contains("Running"), "{history}");
+    assert!(!history.contains(" — running"), "{history}");
     assert!(history.contains("existing transcript"));
     assert!(history.contains("RESULT-MARKER"));
     for i in 0..100 {
@@ -1301,7 +1366,7 @@ fn running_preview_wraps_full_command_across_rows() {
         }),
     );
     let visible = terminal.screen().contents();
-    assert!(visible.contains("[> Running]"), "{visible}");
+    assert!(visible.contains(" — running"), "{visible}");
     assert!(
         visible.replace('\n', "").contains("END-MARKER"),
         "{visible}"
@@ -1335,16 +1400,12 @@ fn running_preview_shows_intent_on_separate_line() {
     let lines: Vec<_> = visible.lines().collect();
     let first = lines
         .iter()
-        .position(|line| line.contains("[> Running]"))
+        .position(|line| line.contains(" — running"))
         .unwrap();
-    assert!(lines[first].contains("Check the output"), "{visible}");
-    assert!(!lines[first].contains("cmd=sleep 1"), "{visible}");
-    assert!(
-        lines[first + 1].contains("            cmd=sleep 1"),
-        "{visible}"
-    );
-    assert!(lines[first + 1].contains("timeout=30"), "{visible}");
-    assert!(!visible.contains("intent:"), "{visible}");
+    assert_eq!(lines[first], "› Check the output — running", "{visible}");
+    assert_eq!(lines[first + 1], "  Shell · timeout 30 s", "{visible}");
+    assert_eq!(lines[first + 2], "  $ sleep 1", "{visible}");
+    assert!(!visible.contains("intent="), "{visible}");
     feed(&mut terminal, live.tool_result("intent", "completed\n"));
     feed(&mut terminal, live.finish());
     assert!(!transcript(&mut terminal).contains("Check the output"));
@@ -1377,11 +1438,11 @@ fn running_preview_tracks_call_ids_and_cancellation_cleans_up() {
     assert_eq!(terminal.screen().contents().matches("FIRST").count(), 1);
     feed(&mut terminal, live.tool_result("b", "SECOND completed\n"));
     let visible = terminal.screen().contents();
-    assert!(visible.contains("[> Running] FIRST"), "{visible}");
-    assert!(!visible.contains("[> Running] SECOND"), "{visible}");
+    assert!(visible.contains("› FIRST — running"), "{visible}");
+    assert!(!visible.contains("› SECOND — running"), "{visible}");
     feed(&mut terminal, live.finish());
     let history = transcript(&mut terminal);
-    assert!(!history.contains("Running"), "{history}");
+    assert!(!history.contains(" — running"), "{history}");
     assert!(history.contains("SECOND completed"));
     assert!(!terminal.screen().hide_cursor());
 }
@@ -1417,8 +1478,8 @@ fn running_previews_are_bounded_sanitized_and_resize_safely() {
     }
     feed(&mut terminal, live.finish());
     let history = transcript(&mut terminal);
-    assert!(!history.contains("Running"), "{history}");
-    assert!(!history.contains("url="), "{history}");
+    assert!(!history.contains(" — running"), "{history}");
+    assert!(!history.contains("␛[2J"), "{history}");
     assert!(history.contains("PRESERVE"));
 }
 
@@ -1460,7 +1521,7 @@ fn voice_tool_activity_has_no_text_prompt_and_cleans_up() {
     let visible = terminal.screen().contents();
     for text in [
         "You: voice transcript",
-        "Running] spawn",
+        "› Delegate a task — running",
         "Review docs",
         "Reading",
         "Model: gpt-realtime",
@@ -1487,7 +1548,7 @@ fn voice_tool_activity_has_no_text_prompt_and_cleans_up() {
             "{history}"
         );
     }
-    for text in ["Running]", "Reading", "Model: gpt-realtime"] {
+    for text in [" — running", "Reading", "Model: gpt-realtime"] {
         assert!(!history.contains(text), "{history}");
     }
     assert!(!terminal.screen().hide_cursor());
@@ -1596,7 +1657,7 @@ fn spawn_activity_shares_footer_space_and_cleans_up_incomplete_groups() {
         live.spawn_activity(&spawn_activity("b", 0, 1, "Task-B", Started)),
     );
     let visible = terminal.screen().contents();
-    assert!(visible.contains("[> Running] spawn"), "{visible}");
+    assert!(visible.contains("› Subagents — running"), "{visible}");
     assert!(visible.contains("scan↵files · Task-A"), "{visible}");
     assert!(visible.contains("Task-B"), "{visible}");
     assert!(!visible.contains("agents="), "{visible}");
