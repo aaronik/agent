@@ -3467,6 +3467,41 @@ fn context_trimming_restores_on_startup_resume_and_can_be_toggled_off() {
 }
 
 #[test]
+fn replay_shows_full_numbered_communicate_message() {
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_root(home.path().join(".agent"));
+    let mut session = agent_rs::session::Session::new("progress-display".into(), vec![]);
+    session.trim_context = true;
+    let message = format!(
+        "First progress line\n{}Last progress line",
+        "More details\n".repeat(85)
+    );
+    session.messages.push(
+        serde_json::from_value(json!({
+            "role": "tool", "name": "communicate", "status": "success",
+            "tool_call_id": "progress", "content": message
+        }))
+        .unwrap(),
+    );
+    store.save(&session).unwrap();
+    agent_command()
+        .env("HOME", home.path())
+        .args([
+            "--model",
+            "mock",
+            "--single",
+            "--resume",
+            "progress-display",
+            "/session",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(message))
+        .stdout(predicates::str::contains("Tool output #1"))
+        .stdout(predicates::str::contains("Open full output").not());
+}
+
+#[test]
 fn replay_shows_compact_trim_panels_and_preserves_context_accounting() {
     let home = tempfile::tempdir().unwrap();
     let store = SessionStore::with_root(home.path().join(".agent"));

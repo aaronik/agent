@@ -859,27 +859,36 @@ fn search_replace_summarizes_both_payloads_and_keeps_the_linked_diff() {
 }
 
 #[test]
-fn long_communicate_messages_keep_progress_style_and_link_to_full_text() {
+fn long_communicate_messages_are_displayed_in_full() {
     let display = TerminalDisplay::new();
-    let content = "first\nsecond\nhidden tail\n".to_owned();
-    let rendered = display.format_tool_result(&ToolResult {
-        tool_call_id: "progress".into(),
+    let content = format!(
+        "  first\n\nthird line\n{}final line  ",
+        "long text ".repeat(40)
+    );
+    let call = ToolCall {
+        id: "progress".into(),
         name: "communicate".into(),
+        arguments: json!({"message": content}),
+    };
+    let result = ToolResult {
+        tool_call_id: call.id.clone(),
+        name: call.name.clone(),
         status: ToolStatus::Success,
         content: content.clone(),
         elapsed_ms: Some(12),
         subagent_usages: Vec::new(),
         context_edit: None,
         images: Vec::new(),
-    });
-    assert_eq!(
-        strip_ansi(&rendered),
-        "\nfirst\nsecond… (12 ms)\nOpen full output\n\n"
-    );
-    assert!(!rendered.contains("hidden tail"));
-    assert!(rendered.contains("12 ms"));
-    assert!(!rendered.contains("╭─"));
-    assert_eq!(read_linked_text(&rendered, "Open full output"), content);
+    };
+    let rendered = display.format_tool_result_for_call(&result, Some(&call));
+    assert_eq!(strip_ansi(&rendered), format!("\n{content} (12 ms)\n\n"));
+    assert!(!rendered.contains("\x1b]8;;"));
+
+    let mut live = LiveRenderer::new(40, 12);
+    live.start("Working");
+    let preview = live.tool_start(&call);
+    assert!(!preview.contains("message=") && !preview.contains("…"));
+    assert!(live.tool_result(&call.id, &rendered).contains("final line"));
 }
 
 #[test]

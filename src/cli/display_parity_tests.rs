@@ -21,6 +21,7 @@ const COMMAND_ENV: &str = "AGENT_TEST_DISPLAY_PARITY_ARGS";
 const CHILD_STATUS: &str = "Inspecting the display fixture";
 const TASK: &str = "Review parity";
 const PROGRESS: &str = "Continuing the display check";
+const PROGRESS_END: &str = "The final line of the progress update";
 const SHELL_INTENT: &str = "Check shell output";
 const RESULT: &str = "SHELL_RESULT";
 const FINISH: &str = "Display check complete";
@@ -55,7 +56,7 @@ async fn text_and_voice_share_the_tool_display_contract() {
         ),
         call(
             "communicate",
-            json!({"intent": "Share progress", "message": PROGRESS}),
+            json!({"intent": "Share progress", "message": format!("{PROGRESS}\nChecking the next step\n{PROGRESS_END}")}),
         ),
         call(
             "run_shell_command",
@@ -243,7 +244,7 @@ async fn check_terminal(mode: &str, model: &str, url: &str) {
                 if saw_spawn
                     && screen.contains(" — running")
                     && screen.contains(SHELL_INTENT)
-                    && screen.contains(PROGRESS)
+                    && screen.contains(PROGRESS_END)
                     && !screen.contains("[Spawn 1/1]")
                 {
                     saw_shell = true;
@@ -294,7 +295,12 @@ async fn check_terminal(mode: &str, model: &str, url: &str) {
         Some(&""),
         "{mode}: {transcript}"
     );
-    assert_eq!(rows.get(progress + 1), Some(&""), "{mode}: {transcript}");
+    assert_eq!(rows.get(progress + 1), Some(&"Checking the next step"));
+    assert!(
+        rows[progress + 2].starts_with(PROGRESS_END),
+        "{mode}: {transcript}"
+    );
+    assert_eq!(rows.get(progress + 3), Some(&""), "{mode}: {transcript}");
     assert_eq!(
         transcript.matches(SPAWN_SUMMARY).count(),
         1,

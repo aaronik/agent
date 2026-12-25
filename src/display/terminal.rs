@@ -428,18 +428,17 @@ impl TerminalDisplay {
         if let Some(update) = context.update {
             return format_context_update(result, call, update);
         }
-        if result.name == "communicate" && context.number.is_none() {
+        if result.name == "communicate" {
             let elapsed = result
                 .elapsed_ms
                 .map(|elapsed_ms| format!(" ({})", format_elapsed(elapsed_ms)))
                 .unwrap_or_default();
-            let message = sanitize_terminal_text(result.content.trim());
-            if let Some(preview) = preview_tool_output(&message)
-                && let Ok(link) = full_text_link(&result.content, "Open full output")
-            {
-                return format!("\n{DIM}{ITALIC}{preview}…{elapsed}{RESET}\n{link}\n\n");
-            }
-            return format!("\n{DIM}{ITALIC}{message}{elapsed}{RESET}\n\n");
+            let message = sanitize_terminal_text(&result.content);
+            let number = context
+                .number
+                .map(|number| format!("Tool output #{number}\n"))
+                .unwrap_or_default();
+            return format!("\n{DIM}{number}{ITALIC}{message}{elapsed}{RESET}\n\n");
         }
 
         let exit_code = extract_shell_exit_code(&result.name, &result.content);
@@ -774,7 +773,8 @@ fn format_args_lines(call: &ToolCall, link_full_text: bool) -> Vec<String> {
     for (key, value) in args {
         let field = (call.name.as_str(), key.as_str());
         if (key == "intent" && value.as_str().is_some_and(|text| !text.trim().is_empty()))
-            || matches!(field, (crate::agent::context_edit::TOOL_NAME, "keep"))
+            // The completed progress message is printed inline, not as a running preview.
+            || matches!(field, ("communicate", "message") | (crate::agent::context_edit::TOOL_NAME, "keep"))
             || matches!(
                 field,
                 ("read_file" | "write_file" | "search_replace", "path")
@@ -803,11 +803,7 @@ fn format_args_lines(call: &ToolCall, link_full_text: bool) -> Vec<String> {
             ("anonymous_browser_session", "javascript") => Some("Open full script"),
             _ => None,
         };
-        let preview = if label.is_some() || field == ("communicate", "message") {
-            preview_tool_output(&rendered)
-        } else {
-            None
-        };
+        let preview = label.and_then(|_| preview_tool_output(&rendered));
         let link = if link_full_text {
             label.zip(raw).and_then(|(label, text)| {
                 preview.as_ref()?;
