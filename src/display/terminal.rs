@@ -8,6 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 mod live;
 mod markdown_stream;
+mod markdown_table;
 mod spawn_activity;
 pub use live::LiveRenderer;
 pub use markdown_stream::AssistantMarkdownStream;
@@ -1292,8 +1293,7 @@ fn render_markdown_with_termimad(content: &str) -> String {
     let mut text =
         termimad::minimad::parse_text(&normalized, termimad::minimad::Options::default());
     add_table_borders(&mut text);
-    let formatted = termimad::FmtText::from_text(&skin, text, Some(width));
-    let mut rendered = formatted.to_string();
+    let mut rendered = markdown_table::render(text, &skin, width);
     for (index, destination) in clickable.iter().enumerate() {
         rendered = rendered.replace(
             &format!("\u{e000}{index}\u{e001}"),

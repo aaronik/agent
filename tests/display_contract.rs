@@ -276,6 +276,36 @@ fn wide_assistant_table_cells_wrap_without_breaking_columns() {
 }
 
 #[test]
+fn long_assistant_table_columns_leave_room_for_shorter_columns() {
+    use agent_rs::display::terminal::AssistantMarkdownStream;
+
+    let width = usize::from(termimad::terminal_size().0);
+    let details = "Details about the rollout and the expected results. ".repeat(width);
+    let follow_up = "Check the metrics and update the documentation. ".repeat(width / 2);
+    let source = format!(
+        "| Details | Follow-up | Current status | ID |\n| --- | --- | --- | ---: |\n| {details}| {follow_up}| Ready for review | 7 |\n"
+    );
+    let replay = TerminalDisplay::new().format_assistant_content(&source);
+    let plain = strip_ansi(&replay);
+    let header = plain.lines().find(|line| line.starts_with('│')).unwrap();
+    let cells: Vec<_> = header.split('│').skip(1).take(4).collect();
+    assert_eq!(cells.len(), 4, "{header}");
+    assert_eq!(cells[2].trim(), "Current status", "{header}");
+    assert_eq!(cells[3].width(), 3, "compact IDs need no extra width");
+    assert!(cells[0].width().abs_diff(cells[1].width()) <= 1, "{header}");
+    assert!(plain.contains("Ready for review"));
+    assert!(plain.lines().all(|line| line.width() < width));
+
+    let mut stream = AssistantMarkdownStream::default();
+    let mut streamed = String::new();
+    for chunk in source.as_bytes().chunks(19) {
+        streamed.push_str(&stream.push(std::str::from_utf8(chunk).unwrap()));
+    }
+    streamed.push_str(&stream.finish());
+    assert_eq!(streamed, replay);
+}
+
+#[test]
 fn assistant_table_with_long_links_keeps_each_physical_row_within_width() {
     let source = "| Item | Long link | Description |\n| --- | --- | --- |\n| Documentation | [A very long documentation link](https://docs.example.com/guides/getting-started/configuration/advanced-options?environment=production&feature=table-rendering&display=wide-cells) | A link with a long path and several query parameters. |\n| Report | [A lengthy report URL](https://reports.example.org/2026/03/analysis-of-very-wide-markdown-tables-and-how-long-hyperlinks-render-in-terminal-output) | Tests a long label and descriptive text that may wrap together. |\n| Download | [Download the example archive](https://downloads.example.net/releases/stable/2026/03/example-archive-with-an-especially-long-filename-and-version-number-1.2.3.tar.gz) | Tests a long filename in a link. |\n";
     let rendered = TerminalDisplay::new().format_assistant_content(source);
