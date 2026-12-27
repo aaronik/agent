@@ -51,6 +51,7 @@ pub(crate) struct ToolOutputUpdate<'a> {
 struct AssistantReply {
     markdown: AssistantMarkdownStream,
     started: bool,
+    pending_breaks: usize,
 }
 
 impl AssistantReply {
@@ -61,20 +62,41 @@ impl AssistantReply {
 
     fn finish(&mut self) -> String {
         let rendered = self.markdown.finish();
-        let rendered = self.separate(rendered);
+        let mut output = self.separate(rendered);
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
         self.started = false;
-        rendered
+        self.pending_breaks = 0;
+        output
     }
 
     fn separate(&mut self, rendered: String) -> String {
-        if self.started {
-            return rendered;
-        }
-        if rendered.trim().is_empty() {
+        let text = if self.started {
+            rendered.as_str()
+        } else {
+            if rendered.trim().is_empty() {
+                return String::new();
+            }
+            self.started = true;
+            self.pending_breaks = 1;
+            rendered.trim_start_matches('\n')
+        };
+        // Emit the line ending now, but defer extra paragraph breaks until
+        // there's another paragraph. They must not pad the footer.
+        let body = text.trim_end_matches('\n');
+        let breaks = text.len() - body.len();
+        if body.is_empty() {
+            self.pending_breaks += breaks;
             return String::new();
         }
-        self.started = true;
-        format!("\n{}", rendered.trim_start_matches('\n'))
+        let mut output = "\n".repeat(self.pending_breaks);
+        output.push_str(body);
+        if breaks > 0 {
+            output.push('\n');
+        }
+        self.pending_breaks = breaks.saturating_sub(1);
+        output
     }
 }
 
@@ -83,12 +105,24 @@ mod assistant_reply_tests {
     use super::AssistantReply;
 
     #[test]
+    fn reply_ends_on_a_fresh_line_without_losing_paragraph_breaks() {
+        for ending in ["", "\n", "\n\n"] {
+            let mut reply = AssistantReply::default();
+            let mut output = reply.push("First\n\n");
+            output.push_str(&reply.push("Last"));
+            output.push_str(&reply.push(ending));
+            output.push_str(&reply.finish());
+            assert_eq!(output, "\nFirst\n\nLast\n");
+        }
+    }
+
+    #[test]
     fn reply_separator_is_deferred_until_visible_output_and_resets_on_finish() {
         let mut reply = AssistantReply::default();
         assert!(reply.push("\n\n").is_empty());
         assert!(reply.finish().is_empty());
         assert!(reply.push("Buffered reply").is_empty());
-        assert_eq!(reply.finish(), "\nBuffered reply");
+        assert_eq!(reply.finish(), "\nBuffered reply\n");
         assert_eq!(reply.push("First line\n"), "\nFirst line\n");
         assert_eq!(reply.push("Second line\n"), "Second line\n");
         assert!(reply.finish().is_empty());
@@ -156,15 +190,23 @@ impl TerminalDisplay {
         format!("\n{final_content}")
     }
 
-    pub fn format_standalone_footer(status_line: &str) -> String {
-        let status = if io::stdout().is_terminal()
-            && let Ok((width, _)) = crossterm::terminal::size()
+    pub fn format_standalone_footer(status_line: &str, session_id: &str) -> String {
+        if io::stdout().is_terminal()
+            && let Ok((width, height)) = crossterm::terminal::size()
         {
-            fit_footer_status(status_line, usize::from(width.saturating_sub(1)))
+            let width = usize::from(width.saturating_sub(1));
+            let status = fit_footer_status(&working_input_preview(status_line), width);
+            let mut footer = format!("\n{DIM}{status}{RESET}");
+            if height > 4
+                && let Some(id) = footer_session_line(session_id, width)
+            {
+                footer.push('\n');
+                footer.push_str(&id);
+            }
+            footer
         } else {
-            status_line.to_string()
-        };
-        format!("\n\n{status}")
+            format!("\n{status_line}")
+        }
     }
 
     fn transaction(&self, update: impl FnOnce(&mut LiveRenderer) -> String) {
@@ -209,25 +251,36 @@ impl TerminalDisplay {
         write_render_transaction(&rendered, renderer.is_some());
     }
 
-    pub fn render_turn_submitted(&self, status_line: &str) {
-        self.start_live(status_line, LiveRenderer::start);
+    pub fn render_turn_submitted(&self, status_line: &str, session_id: &str) {
+        self.start_live(status_line, session_id, |live, status| {
+            let cursor = io::stdin()
+                .is_terminal()
+                .then(terminal_cursor_position)
+                .flatten();
+            live.start_at(status, cursor)
+        });
     }
 
-    pub(crate) fn start_voice(&self, status_line: &str) {
-        self.start_live(status_line, LiveRenderer::start_voice);
+    pub(crate) fn start_voice(&self, status_line: &str, session_id: &str) {
+        self.start_live(status_line, session_id, LiveRenderer::start_voice);
     }
 
     pub(crate) fn render_plain_text(&self, text: &str) {
         self.output(&sanitize_terminal_text(text));
     }
 
-    fn start_live(&self, status_line: &str, start: fn(&mut LiveRenderer, &str) -> String) {
+    fn start_live(
+        &self,
+        status_line: &str,
+        session_id: &str,
+        start: fn(&mut LiveRenderer, &str) -> String,
+    ) {
         if self.live_enabled
             && io::stdout().is_terminal()
             && let Ok((width, height)) = crossterm::terminal::size()
             && let Ok(mut renderer) = self.renderer.lock()
         {
-            let mut live = LiveRenderer::new(width, height);
+            let mut live = LiveRenderer::new(width, height).with_session_id(session_id);
             write_render_transaction(&start(&mut live, status_line), true);
             *renderer = Some(live);
         }
@@ -307,7 +360,6 @@ impl TerminalDisplay {
         if let Some(count) = attachments {
             rendered.push_str(&format!("[attached {count} image(s)]\n"));
         }
-        rendered.push('\n');
         self.output(&rendered);
     }
 
@@ -316,7 +368,7 @@ impl TerminalDisplay {
             AgentMessage::System { .. } | AgentMessage::Tool(_) => {}
             AgentMessage::Monitor { content } => {
                 self.output(&format!(
-                    "\n[Monitor] {}\n\n",
+                    "\n[Monitor] {}\n",
                     sanitize_terminal_text(content)
                 ));
             }
@@ -329,6 +381,7 @@ impl TerminalDisplay {
                     self.output(&format!(
                         "\n{}\n",
                         self.format_assistant_content(&assistant.content)
+                            .trim_matches('\n')
                     ));
                 }
             }
@@ -435,7 +488,7 @@ impl TerminalDisplay {
                 .number
                 .map(|number| format!("Tool output #{number}\n"))
                 .unwrap_or_default();
-            return format!("\n{DIM}{number}{ITALIC}{message}{RESET}\n\n");
+            return format!("\n{DIM}{number}{ITALIC}{message}{RESET}\n");
         }
 
         let exit_code = extract_shell_exit_code(&result.name, &result.content);
@@ -1108,6 +1161,25 @@ fn char_byte_index(text: &str, character_index: usize) -> usize {
         .nth(character_index)
         .map(|(index, _)| index)
         .unwrap_or(text.len())
+}
+
+fn footer_session_line(session_id: &str, width: usize) -> Option<String> {
+    const LABEL: &str = "sessionId: ";
+    let id = working_input_preview(session_id);
+    if id.is_empty() || width < 9 {
+        return None;
+    }
+    // Prefer a copyable UUID over its label. If even that won't fit,
+    // clearly mark the short prefix as incomplete.
+    let line = if LABEL.len() + id.width() <= width {
+        format!("{LABEL}{id}")
+    } else if id.width() <= width {
+        id
+    } else {
+        let label = if width >= LABEL.len() + 9 { LABEL } else { "" };
+        format!("{label}{}…", truncate_to_width(&id, 8))
+    };
+    Some(styled(DIM, &line))
 }
 
 fn fit_footer_status(status: &str, width: usize) -> String {

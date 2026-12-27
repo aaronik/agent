@@ -177,11 +177,28 @@ fn ctrl_c_at_prompt_prints_session_id_on_exit() {
         .lines()
         .find_map(|line| line.trim().strip_prefix("sessionId: "))
         .unwrap();
-    assert_eq!(
-        output.matches(&format!("sessionId: {id}")).count(),
-        2,
+    let label = format!("sessionId: {id}");
+    let (before_prompt, after_prompt) = output.split_once("\x1b[6n").unwrap();
+    let rows: Vec<_> = before_prompt.lines().collect();
+    let index = rows.iter().position(|row| row.contains("Cost: ")).unwrap();
+    assert!(
+        rows[..index].iter().any(|row| row.contains(&label)),
         "{output}"
     );
+    // The preceding row contains invisible title and cursor-style escapes.
+    let mut terminal = vt100::Parser::new(24, 120, 0);
+    terminal.process(before_prompt.as_bytes());
+    let screen = terminal.screen().contents();
+    let (above, _) = screen.split_once("Cost: ").unwrap();
+    assert!(
+        above.ends_with("\n\n") && !above.ends_with("\n\n\n"),
+        "{screen:?}"
+    );
+    let status = rows[index];
+    assert!(status.starts_with("\x1b[2mCost: "), "{output}");
+    assert!(status.ends_with("\x1b[0m"), "{output}");
+    assert!(rows[index + 1].contains(&label), "{output}");
+    assert_eq!(after_prompt.matches(&label).count(), 1, "{output}");
 }
 
 #[test]
@@ -738,6 +755,10 @@ fn resume_replay_matches_original_prompt_tool_and_reply() {
         String::from_utf8(output.stdout).unwrap()
     };
     let original = run(&["run echo hi\nnext line"]);
+    assert!(
+        original.contains("Tool completed: hi\n\nCost: "),
+        "{original}"
+    );
     let replay = run(&["--resume"]);
     let prompt = "\n\x1b[92m~\x1b[0m\x1b[96m: \x1b[0m\x1b[37mrun echo hi\x1b[0m\n\x1b[94m::: \x1b[0m\x1b[37mnext line\x1b[0m\n";
     let reply = "\nTool completed: hi\n";
@@ -2567,15 +2588,21 @@ async fn missing_final_message_returns_to_interactive_prompt() {
                     let colon = unicode_width::UnicodeWidthStr::width(path) as u16;
                     palettes.push((color(0), color(colon), color(colon + 2)));
                 }
-                if !line.trim().is_empty() {
-                    lines.push(line);
-                }
+                lines.push(line);
             }
         }
         assert_eq!(palettes.len(), 1, "{lines:?}");
         (lines, palettes[0])
     };
     let (live_rows, live_palette) = inspect(&mut terminal);
+    assert!(
+        live_rows
+            .windows(3)
+            .any(|rows| rows[0].ends_with(": truncated-probe-z19")
+                && rows[1].is_empty()
+                && rows[2] == "Partial answer"),
+        "{live_rows:?}"
+    );
     assert_eq!(live_palette.0, vt100::Color::Idx(10));
     let (index, prompt) = live_rows
         .iter()
@@ -2586,8 +2613,8 @@ async fn missing_final_message_returns_to_interactive_prompt() {
         prompt.starts_with(std::env::current_dir().unwrap().to_string_lossy().as_ref()),
         "{prompt}"
     );
-    let exchange = &live_rows[index..index + 2];
-    assert_eq!(exchange[1], "Recovered answer");
+    let exchange = &live_rows[index..index + 3];
+    assert_eq!(&exchange[1..], &["", "Recovered answer"], "{live_rows:?}");
 
     let replay = agent_command()
         .env("HOME", home.path())
@@ -2600,7 +2627,7 @@ async fn missing_final_message_returns_to_interactive_prompt() {
     replay_terminal.process(replay.replace('\n', "\r\n").as_bytes());
     let (replay_rows, replay_palette) = inspect(&mut replay_terminal);
     assert!(
-        replay_rows.windows(2).any(|rows| rows == exchange),
+        replay_rows.windows(3).any(|rows| rows == exchange),
         "{replay}"
     );
     assert_eq!(replay_palette, live_palette, "{replay}");

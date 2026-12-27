@@ -602,8 +602,8 @@ fn streamed_assistant_final_render_only_appends_unstreamed_suffix() {
 #[test]
 fn standalone_footer_keeps_a_blank_separator_above_status() {
     assert_eq!(
-        TerminalDisplay::format_standalone_footer("Cost: $0"),
-        "\n\nCost: $0"
+        TerminalDisplay::format_standalone_footer("Cost: $0", "id"),
+        "\nCost: $0"
     );
 }
 
@@ -911,7 +911,7 @@ fn long_communicate_messages_are_displayed_in_full() {
         images: Vec::new(),
     };
     let rendered = display.format_tool_result_for_call(&result, Some(&call));
-    assert_eq!(strip_ansi(&rendered), format!("\n{content}\n\n"));
+    assert_eq!(strip_ansi(&rendered), format!("\n{content}\n"));
     assert!(!rendered.contains("\x1b]8;;"));
 
     let mut live = LiveRenderer::new(40, 12);
@@ -935,7 +935,7 @@ fn communicate_renders_as_progress_text_without_timing() {
         images: Vec::new(),
     });
 
-    assert_eq!(strip_ansi(&rendered), "\nworking\n\n");
+    assert_eq!(strip_ansi(&rendered), "\nworking\n");
 }
 
 #[test]
@@ -1069,6 +1069,44 @@ fn feed(parser: &mut vt100::Parser, text: String) {
 }
 
 #[test]
+fn live_footer_leaves_one_blank_row_after_the_reply() {
+    for reply in ["Answer", "Answer\n"] {
+        let mut terminal = vt100::Parser::new(12, 80, 100);
+        let mut live = LiveRenderer::new(80, 12).with_session_id("id");
+        feed(&mut terminal, live.start("Cost: $0"));
+        feed(&mut terminal, live.output(reply));
+        let visible = terminal.screen().contents();
+        assert!(visible.contains("Answer\n\nCost: $0"), "{visible:?}");
+    }
+}
+
+#[test]
+fn session_footer_fits_without_wrapping_or_displacing_input() {
+    let id = "12345678-1234-1234-1234-123456789abc";
+    for (width, height, expected) in [
+        (80, 12, format!("sessionId: {id}")),
+        (40, 12, id.to_string()),
+        (24, 12, "sessionId: 12345678…".to_string()),
+        (80, 4, String::new()),
+    ] {
+        let mut terminal = vt100::Parser::new(height, width, 100);
+        let mut live = LiveRenderer::new(width, height).with_session_id(id);
+        feed(&mut terminal, live.start("Cost: $0"));
+        feed(&mut terminal, live.status("Cost: $1"));
+        feed(&mut terminal, live.input("draft", 5, "INSERT", "~"));
+        let visible = terminal.screen().contents();
+        let rows: Vec<_> = visible.lines().collect();
+        let status = rows.iter().position(|row| *row == "Cost: $1").unwrap();
+        assert!(rows[status - 1].is_empty(), "{visible}");
+        if !expected.is_empty() {
+            assert_eq!(rows[status + 1], expected, "{visible}");
+        }
+        assert!(rows.last().unwrap().contains("draft│"), "{visible}");
+        assert!(rows.iter().all(|row| row.width() < width.into()));
+    }
+}
+
+#[test]
 fn live_footer_keeps_trailing_mode_badges_when_details_are_clipped() {
     let mut terminal = vt100::Parser::new(12, 80, 100);
     let mut live = LiveRenderer::new(80, 12);
@@ -1102,7 +1140,7 @@ fn live_footer_keeps_active_monitors_visible_on_narrow_terminals() {
 #[test]
 fn live_output_preserves_scrollback_and_cleans_up_the_footer() {
     let mut terminal = vt100::Parser::new(12, 40, 1000);
-    let mut live = LiveRenderer::new(40, 12);
+    let mut live = LiveRenderer::new(40, 12).with_session_id("session-marker");
     terminal.process(b"existing transcript\r\n");
     feed(&mut terminal, live.start("cost: $0"));
     for i in 0..100 {
@@ -1124,6 +1162,8 @@ fn live_output_preserves_scrollback_and_cleans_up_the_footer() {
         );
     }
     assert!(!history.contains("cost: $0"));
+    assert!(!history.contains("session-marker"));
+    assert!(!history.contains("───"));
     assert!(!history.contains('⠋'));
     assert!(!history.contains('⠹'));
 }

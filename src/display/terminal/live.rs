@@ -12,8 +12,8 @@ use super::spawn_activity::{Change, SpawnRows};
 use crate::tools::SpawnActivity;
 
 use super::{
-    CYAN, RESET, SPINNER_FRAMES, ToolEntry, VisualToolStatus, char_byte_index, fit_footer_status,
-    styled, truncate_to_width, working_input_preview,
+    CYAN, DIM, RESET, SPINNER_FRAMES, ToolEntry, VisualToolStatus, char_byte_index,
+    fit_footer_status, footer_session_line, styled, truncate_to_width, working_input_preview,
 };
 
 fn wrap_preview(text: &str, width: usize) -> Vec<String> {
@@ -36,6 +36,7 @@ pub struct LiveRenderer {
     active: bool,
     show_input: bool,
     status: String,
+    session_id: String,
     input: String,
     cursor: usize,
     mode: String,
@@ -66,6 +67,7 @@ impl LiveRenderer {
             active: false,
             show_input: true,
             status: String::new(),
+            session_id: String::new(),
             input: String::new(),
             cursor: 0,
             mode: "INSERT".into(),
@@ -76,25 +78,43 @@ impl LiveRenderer {
         }
     }
 
+    pub fn with_session_id(mut self, session_id: &str) -> Self {
+        self.session_id = session_id.to_owned();
+        self
+    }
+
     pub fn size(&self) -> (u16, u16) {
         (self.width, self.height)
     }
 
     pub fn start(&mut self, status: &str) -> String {
-        self.start_with_input(status, true)
+        self.start_at(status, None)
+    }
+
+    pub(super) fn start_at(&mut self, status: &str, cursor: Option<(u16, u16)>) -> String {
+        self.start_with_input(status, true, cursor)
     }
 
     pub fn start_voice(&mut self, status: &str) -> String {
-        self.start_with_input(status, false)
+        self.start_with_input(status, false, None)
     }
 
-    fn start_with_input(&mut self, status: &str, show_input: bool) -> String {
+    fn start_with_input(
+        &mut self,
+        status: &str,
+        show_input: bool,
+        cursor: Option<(u16, u16)>,
+    ) -> String {
         self.show_input = show_input;
         self.active = true;
         self.status = status.into();
-        // Establish a known output position without erasing existing output.
-        // LF at the physical bottom pushes one row into native scrollback.
-        let prefix = format!("\x1b[?25l\x1b[r\x1b[{};1H\r\n", self.height);
+        // The submitted prompt already ends on a fresh row. Restore it after
+        // resetting scroll margins (which homes the cursor). If the terminal
+        // cannot report its position, scroll a fresh row into view as before.
+        let prefix = match cursor {
+            Some((0, row)) if row < self.height => format!("\x1b[?25l\x1b[r\x1b[{};1H", row + 1),
+            _ => format!("\x1b[?25l\x1b[r\x1b[{};1H\r\n", self.height),
+        };
         self.terminal.process(prefix.as_bytes());
         format!("{prefix}{}", self.draw())
     }
@@ -324,8 +344,18 @@ impl LiveRenderer {
         }
         let activity = self.activity_lines(lines.len());
         let activity_rows = activity.len() as u16;
-        let reserve = lines.len() as u16 + activity_rows + 2;
+        let width = usize::from(self.width - 1);
+        // Only use spare space: never evict activity, input or the transcript cursor.
         let (row, col) = self.terminal.screen().cursor_position();
+        // A newline-terminated response already leaves a blank cursor row.
+        let separator = u16::from(col != 0 || activity_rows != 0);
+        let mut reserve = lines.len() as u16 + activity_rows + 1 + separator;
+        let session_line = if reserve + 1 < self.height {
+            footer_session_line(&self.session_id, width)
+        } else {
+            None
+        };
+        reserve += u16::from(session_line.is_some());
         let available = self.height - row - 1;
         let mut out = String::new();
         if available < reserve {
@@ -368,21 +398,19 @@ impl LiveRenderer {
             } else {
                 line.clone()
             };
-            out.push_str(&format!("\x1b[{};1H{line}{RESET}", row + 3 + index as u16));
+            out.push_str(&format!("\x1b[{};1H{line}{RESET}", row + 2 + index as u16));
         }
-        out.push_str(&format!(
-            "\x1b[{};1H\x1b[2m{}",
-            row + 3 + activity_rows,
-            fit_footer_status(
-                &working_input_preview(&self.status),
-                usize::from(self.width - 1)
-            )
-        ));
-        for (index, line) in lines.iter().enumerate() {
-            out.push_str(&format!(
-                "\x1b[{};1H\x1b[0;36m{line}{RESET}",
-                row + 4 + activity_rows + index as u16
-            ));
+        let status_row = row + 2 + activity_rows + separator;
+        let status = fit_footer_status(&working_input_preview(&self.status), width);
+        out.push_str(&format!("\x1b[{status_row};1H{DIM}{status}{RESET}"));
+        let mut next_row = status_row + 1;
+        if let Some(id) = session_line {
+            out.push_str(&format!("\x1b[{next_row};1H{id}"));
+            next_row += 1;
+        }
+        for line in lines {
+            out.push_str(&format!("\x1b[{next_row};1H\x1b[0;36m{line}{RESET}"));
+            next_row += 1;
         }
         out.push_str(&self.restore_cursor());
         out

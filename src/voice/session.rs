@@ -147,7 +147,10 @@ pub async fn run_talk_session(
         .is_terminal()
         .then(InputModeGuard::enable)
         .and_then(Result::ok);
-    display.start_voice(&voice_footer(session, &config.model, allow_git_writes));
+    display.start_voice(
+        &voice_footer(session, &config.model, allow_git_writes),
+        &session.session_id,
+    );
     let mut input_gate = InputAudioGate::default();
     let mut wake_response_gate = WakeResponseGate {
         active: config.initial_response && config.wake_word.is_some(),
@@ -196,7 +199,10 @@ pub async fn run_talk_session(
                     Err(err) => break Err(err.into()),
                 }
                 print_status(&display, "reconnected");
-                display.start_voice(&voice_footer(session, &config.model, allow_git_writes));
+                display.start_voice(
+                    &voice_footer(session, &config.model, allow_git_writes),
+                    &session.session_id,
+                );
             }
             TalkLoopAction::ToggleText => break Ok(TalkSessionExit::ToggleText),
             TalkLoopAction::Ended => break Ok(TalkSessionExit::Ended),

@@ -9,10 +9,11 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use reedline::{
     Completer, CompletionResult, DefaultPrompt, EditCommand, EditMode, Editor, FileBackedHistory,
     History, KeyCode, KeyModifiers, Keybindings, ListMenu, Menu, MenuBuilder, MenuEvent, Painter,
-    PromptEditMode, PromptViMode, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent,
+    Prompt, PromptEditMode, PromptViMode, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent,
     SearchDirection, SearchQuery, Signal, Span, Suggestion, Vi, default_vi_insert_keybindings,
     default_vi_normal_keybindings,
 };
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::io::{IsTerminal, Read, Write};
@@ -601,7 +602,7 @@ async fn run_with_args_and_prefill(
             allow_git_writes,
             displayed_monitor_count.get(),
         );
-        display.render_turn_submitted(&status_line);
+        display.render_turn_submitted(&status_line, &session.session_id);
         let cancellation_token = CancellationToken::new();
         let (steering_tx, steering_rx) = std::sync::mpsc::channel();
         let esc_abort = if args.single {
@@ -798,7 +799,10 @@ async fn run_with_args_and_prefill(
             // live footer is gone and any title usage has been accounted for.
             let footer =
                 format_text_footer(session, &session.messages, &model_name, allow_git_writes, 0);
-            println!("{}", TerminalDisplay::format_standalone_footer(&footer));
+            println!(
+                "{}",
+                TerminalDisplay::format_standalone_footer(&footer, &session.session_id)
+            );
         }
 
         match result {
@@ -1953,6 +1957,57 @@ fn load_prompt_history(store: &SessionStore) -> reedline::Result<Vec<String>> {
         .collect())
 }
 
+// Reedline re-anchors from the cursor using the new prompt width on resize.
+// If the directory suddenly wraps, it can erase the footer row above it.
+struct IdlePrompt(DefaultPrompt);
+
+fn fit_idle_path(path: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let available = width.saturating_sub(3); // Vi indicator and a spare column
+    if path.width() <= available {
+        return path.to_owned();
+    }
+    if let Some((_, name)) = path.rsplit_once(std::path::MAIN_SEPARATOR)
+        && name.width() + 2 <= available
+    {
+        return format!("…{}{name}", std::path::MAIN_SEPARATOR);
+    }
+    if available > 0 {
+        "…".into()
+    } else {
+        String::new()
+    }
+}
+
+impl Prompt for IdlePrompt {
+    fn render_prompt_left(&self) -> Cow<'_, str> {
+        let path = self.0.render_prompt_left();
+        match crossterm::terminal::size() {
+            Ok((width, _)) => fit_idle_path(&path, width.into()).into(),
+            Err(_) => path,
+        }
+    }
+
+    fn render_prompt_right(&self) -> Cow<'_, str> {
+        self.0.render_prompt_right()
+    }
+
+    fn render_prompt_indicator(&self, mode: PromptEditMode) -> Cow<'_, str> {
+        self.0.render_prompt_indicator(mode)
+    }
+
+    fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
+        self.0.render_prompt_multiline_indicator()
+    }
+
+    fn render_prompt_history_search_indicator(
+        &self,
+        search: reedline::PromptHistorySearch,
+    ) -> Cow<'_, str> {
+        self.0.render_prompt_history_search_indicator(search)
+    }
+}
+
 async fn prompt_for_input(
     store: &SessionStore,
     session: &Session,
@@ -1990,16 +2045,19 @@ async fn prompt_for_input(
         .with_partial_completions(true)
         .with_edit_mode(Box::new(agent_vi_mode()));
     set_cursor_style_for_mode(PromptEditMode::Vi(PromptViMode::Insert));
-    let prompt = DefaultPrompt::default();
+    let prompt = IdlePrompt(DefaultPrompt::default());
     print!(
         "{}",
-        TerminalDisplay::format_standalone_footer(&format_text_footer(
-            session,
-            &session.messages,
-            model_name,
-            allow_git_writes,
-            monitors.manager.active_count(),
-        ))
+        TerminalDisplay::format_standalone_footer(
+            &format_text_footer(
+                session,
+                &session.messages,
+                model_name,
+                allow_git_writes,
+                monitors.manager.active_count(),
+            ),
+            &session.session_id
+        )
     );
     seed_line_editor_prefill(&mut line_editor, prefill);
 
@@ -3255,6 +3313,14 @@ mod tests {
         assert_eq!(validated_title("Terminal title explanation"), None);
         assert_eq!(validated_title("\x1b]0;Injected Title\x07"), None);
         assert_eq!(validated_title("Title"), None);
+    }
+
+    #[test]
+    fn idle_prompt_leaves_room_for_indicator_after_resize() {
+        assert_eq!(fit_idle_path("~/projects/agent", 24), "~/projects/agent");
+        assert_eq!(fit_idle_path("~/projects/agent", 12), "…/agent");
+        assert_eq!(fit_idle_path("~/projects/漢字漢字", 10), "…");
+        assert_eq!(fit_idle_path("~/projects/agent", 3), "");
     }
 
     #[test]
