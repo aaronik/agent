@@ -430,16 +430,12 @@ impl TerminalDisplay {
             return format_context_update(result, call, update);
         }
         if result.name == "communicate" {
-            let elapsed = result
-                .elapsed_ms
-                .map(|elapsed_ms| format!(" ({})", format_elapsed(elapsed_ms)))
-                .unwrap_or_default();
             let message = sanitize_terminal_text(&result.content);
             let number = context
                 .number
                 .map(|number| format!("Tool output #{number}\n"))
                 .unwrap_or_default();
-            return format!("\n{DIM}{number}{ITALIC}{message}{elapsed}{RESET}\n\n");
+            return format!("\n{DIM}{number}{ITALIC}{message}{RESET}\n\n");
         }
 
         let exit_code = extract_shell_exit_code(&result.name, &result.content);

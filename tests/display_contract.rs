@@ -911,7 +911,7 @@ fn long_communicate_messages_are_displayed_in_full() {
         images: Vec::new(),
     };
     let rendered = display.format_tool_result_for_call(&result, Some(&call));
-    assert_eq!(strip_ansi(&rendered), format!("\n{content} (12 ms)\n\n"));
+    assert_eq!(strip_ansi(&rendered), format!("\n{content}\n\n"));
     assert!(!rendered.contains("\x1b]8;;"));
 
     let mut live = LiveRenderer::new(40, 12);
@@ -922,22 +922,20 @@ fn long_communicate_messages_are_displayed_in_full() {
 }
 
 #[test]
-fn communicate_renders_as_progress_text() {
+fn communicate_renders_as_progress_text_without_timing() {
     let display = TerminalDisplay::new();
     let rendered = display.format_tool_result(&ToolResult {
         tool_call_id: "call_1".to_string(),
         name: "communicate".to_string(),
         status: ToolStatus::Success,
         content: "working".to_string(),
-        elapsed_ms: Some(12),
+        elapsed_ms: Some(0),
         subagent_usages: Vec::new(),
         context_edit: None,
         images: Vec::new(),
     });
 
-    assert!(rendered.contains("working"));
-    assert!(rendered.contains("12 ms"));
-    assert_eq!(strip_ansi(&rendered), "\nworking (12 ms)\n\n");
+    assert_eq!(strip_ansi(&rendered), "\nworking\n\n");
 }
 
 #[test]
