@@ -1,10 +1,11 @@
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
-use super::types::{SESSION_SCHEMA_VERSION, Session};
+use super::types::{SESSION_DIRECTORY_PREFIX, SESSION_SCHEMA_VERSION, Session};
+use crate::agent::AgentMessage;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSearchMatch {
@@ -90,7 +91,6 @@ impl SessionStore {
     }
 
     pub fn load(&self, session_id: Option<&str>) -> io::Result<Session> {
-        self.ensure_dirs()?;
         let id = match session_id {
             Some(id) => id.to_string(),
             None => fs::read_to_string(self.latest_session_path())?
@@ -124,9 +124,13 @@ impl SessionStore {
     }
 
     pub fn list_session_ids(&self) -> io::Result<Vec<String>> {
-        self.ensure_dirs()?;
+        let entries = match fs::read_dir(self.sessions_dir()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
         let mut sessions = Vec::new();
-        for entry in fs::read_dir(self.sessions_dir())? {
+        for entry in entries {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) == Some("json")
@@ -151,31 +155,50 @@ impl SessionStore {
         let mut labels = Vec::new();
         for id in self.list_session_ids()? {
             let label = match self.load(Some(&id)) {
-                Ok(session) => {
-                    let preview = session
-                        .title
-                        .as_deref()
-                        .filter(|title| !title.is_empty())
-                        .map(|title| collapse_preview(title, max_preview_len))
-                        .or_else(|| {
-                            session.messages.iter().find_map(|message| match message {
-                                crate::agent::AgentMessage::User { content }
-                                | crate::agent::AgentMessage::UserWithImages { content, .. } => {
-                                    Some(collapse_preview(content, max_preview_len))
-                                }
-                                _ => None,
-                            })
-                        });
-                    match preview {
-                        Some(preview) if !preview.is_empty() => format!("{id}\t{preview}"),
-                        _ => id,
-                    }
-                }
+                Ok(session) => session_label(&session, max_preview_len),
                 Err(_) => id,
             };
             labels.push(label);
         }
         Ok(labels)
+    }
+
+    pub fn list_session_labels_in_folder(
+        &self,
+        folder: &Path,
+        max_preview_len: usize,
+    ) -> io::Result<Vec<String>> {
+        let folder = folder.canonicalize().map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", folder.display()))
+        })?;
+        if !folder.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("Not a directory: {}", folder.display()),
+            ));
+        }
+
+        let mut matches = Vec::new();
+        for id in self.list_session_ids()? {
+            let Ok(session) = self.load(Some(&id)) else {
+                continue;
+            };
+            // The initial system context has recorded the launch directory since
+            // schema v1 and is preserved when the conversation is compacted.
+            let directory = session.messages.iter().find_map(|message| match message {
+                AgentMessage::System { content } => content.strip_prefix(SESSION_DIRECTORY_PREFIX),
+                _ => None,
+            });
+            if directory.is_some_and(|directory| {
+                let path = Path::new(directory);
+                path == folder || path.canonicalize().is_ok_and(|path| path == folder)
+            }) {
+                matches.push((session.updated_at, session_label(&session, max_preview_len)));
+            }
+        }
+        // Keep the existing file recency order for identical activity timestamps.
+        matches.sort_by_key(|(updated_at, _)| std::cmp::Reverse(*updated_at));
+        Ok(matches.into_iter().map(|(_, label)| label).collect())
     }
 
     pub fn find_sessions(
@@ -342,6 +365,27 @@ fn matching_excerpt(content: &str, query_terms: &[String], max_len: usize) -> St
         excerpt.push_str("...");
     }
     excerpt
+}
+
+fn session_label(session: &Session, max_preview_len: usize) -> String {
+    let preview = session
+        .title
+        .as_deref()
+        .filter(|title| !title.is_empty())
+        .or_else(|| {
+            session.messages.iter().find_map(|message| match message {
+                AgentMessage::User { content } | AgentMessage::UserWithImages { content, .. } => {
+                    Some(content.as_str())
+                }
+                _ => None,
+            })
+        })
+        .map(|content| collapse_preview(content, max_preview_len));
+    let id = &session.session_id;
+    match preview {
+        Some(preview) if !preview.is_empty() => format!("{id}\t{preview}"),
+        _ => id.clone(),
+    }
 }
 
 fn collapse_preview(content: &str, max_len: usize) -> String {

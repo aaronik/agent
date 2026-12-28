@@ -35,6 +35,7 @@ use crate::providers::{
     Provider, effective_model_name, format_cost_and_context_line_with_all_usages, list_models,
     parse_model_id,
 };
+use crate::session::types::SESSION_DIRECTORY_PREFIX;
 use crate::session::{Session, SessionStore};
 use crate::tools::monitor::{MonitorManager, SessionMonitors};
 use crate::tools::spawn::{ACTIVITY_ENV, ACTIVITY_PREFIX, USAGE_PREFIX};
@@ -166,6 +167,14 @@ pub struct Args {
         help = "Request OpenAI Priority processing for text turns (may cost more)"
     )]
     pub fast: bool,
+    #[arg(
+        short = 'F',
+        long,
+        value_name = "PATH",
+        value_hint = ValueHint::DirPath,
+        help = "List saved sessions started in this folder, most recently updated first, and exit"
+    )]
+    pub folder: Option<PathBuf>,
     #[arg(
         short = 'e',
         long,
@@ -313,6 +322,16 @@ async fn run_with_args_and_prefill(
         return Ok(());
     }
     validate_args(&args)?;
+
+    if let Some(folder) = &args.folder {
+        let store = SessionStore::new()?;
+        let labels = store.list_session_labels_in_folder(folder, 80)?;
+        let mut stdout = std::io::stdout().lock();
+        for label in labels {
+            writeln!(stdout, "{label}")?;
+        }
+        return Ok(());
+    }
 
     if args.update_pricing {
         let store = SessionStore::new()?;
@@ -1030,6 +1049,7 @@ async fn run_command_mode(args: &Args) -> Result<(), Box<dyn Error>> {
             update_pricing: false,
             single: true,
             fast: args.fast,
+            folder: None,
             trim_context: args.trim_context,
             talk: false,
             wake_word: None,
@@ -1660,6 +1680,7 @@ fn capture_piped_prompt_prefill(args: &Args) -> Result<Option<String>, Box<dyn E
         || args.command
         || args.talk
         || args.list_models
+        || args.folder.is_some()
         || args.update_pricing
         || args.generate_completions.is_some()
     {
@@ -1727,7 +1748,10 @@ fn load_or_create_session_with_files(
         messages.push(AgentMessage::System { content: memory });
     }
     messages.push(AgentMessage::System {
-        content: format!("[SYSTEM INFO] pwd: {}", std::env::current_dir()?.display()),
+        content: format!(
+            "{SESSION_DIRECTORY_PREFIX}{}",
+            std::env::current_dir()?.display()
+        ),
     });
 
     Ok((Session::new(store.new_session_id(), messages), files))
@@ -2229,6 +2253,7 @@ async fn handle_slash_command(
                     query: Vec::new(),
                     single: args.single,
                     fast,
+                    folder: None,
                     trim_context,
                     model: args.model.clone(),
                     list_models: false,

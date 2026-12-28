@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{AgentMessage, SubagentUsage};
 
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
+pub(crate) const SESSION_DIRECTORY_PREFIX: &str = "[SYSTEM INFO] pwd: ";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Session {

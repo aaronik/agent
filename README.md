@@ -98,6 +98,12 @@ cargo run -- --model mock --single "run echo hi"
 `-s` / `--single` prints the final session cost after a text turn, including
 tool rounds and any prior turns if you resumed a session.
 
+Use `-F PATH` or `--folder PATH` to list saved sessions started in that exact
+folder (not its subfolders), newest activity first. For example,
+`agent --folder .` lists sessions started in the current folder. Each line shows
+a session ID and, when available, its title or first prompt. Use
+`agent --resume ID` to reopen a session.
+
 Run with OpenAI:
 
 ```sh

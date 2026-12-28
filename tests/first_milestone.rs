@@ -15,6 +15,86 @@ fn agent_command() -> Command {
 }
 
 #[test]
+fn folder_lists_matching_sessions_by_latest_update() {
+    use agent_rs::agent::AgentMessage;
+    use agent_rs::session::Session;
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let project = workspace.path().join("my project");
+    let child = project.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let store = SessionStore::with_root(home.path().join(".agent"));
+    let now = chrono::Local::now();
+    // Save in the opposite order from the sessions' activity timestamps.
+    for (id, folder, minutes_ago, title) in [
+        ("recent", Some(&project), 1, Some("Recent Work")),
+        ("older", Some(&project), 5, None),
+        ("child", Some(&child), 0, None),
+        ("unknown", None, 0, None),
+    ] {
+        let mut messages = Vec::new();
+        if let Some(folder) = folder {
+            messages.push(AgentMessage::System {
+                content: format!("[SYSTEM INFO] pwd: {}", folder.display()),
+            });
+        } else {
+            messages.push(AgentMessage::User {
+                content: format!("[SYSTEM INFO] pwd: {}", project.display()),
+            });
+        }
+        messages.push(AgentMessage::User {
+            content: "First\nprompt".into(),
+        });
+        let mut session = Session::new(id.into(), messages);
+        session.updated_at = now - chrono::Duration::minutes(minutes_ago);
+        session.title = title.map(str::to_owned);
+        store.save(&session).unwrap();
+    }
+    std::fs::write(store.sessions_dir().join("broken.json"), "invalid JSON").unwrap();
+
+    for flag in ["--folder", "-F"] {
+        agent_command()
+            .env("HOME", home.path())
+            .env_remove("OPENAI_API_KEY")
+            .current_dir(workspace.path())
+            .args([flag, "my project"])
+            .assert()
+            .success()
+            .stdout("recent\tRecent Work\nolder\tFirst prompt\n")
+            .stderr("");
+    }
+    assert_eq!(store.list_session_ids().unwrap().len(), 5);
+    assert_eq!(store.load(None).unwrap().session_id, "unknown");
+
+    #[cfg(unix)]
+    {
+        let alias = workspace.path().join("alias");
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+        agent_command()
+            .env("HOME", home.path())
+            .arg("--folder")
+            .arg(alias)
+            .assert()
+            .success()
+            .stdout("recent\tRecent Work\nolder\tFirst prompt\n");
+    }
+}
+
+#[test]
+fn folder_with_no_saved_sessions_prints_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    agent_command()
+        .env("HOME", home.path())
+        .args(["--folder", "."])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+    assert!(!home.path().join(".agent").exists());
+}
+
+#[test]
 #[cfg(target_os = "macos")]
 fn successful_text_turn_plays_completion_sound() {
     let temp_home = tempfile::tempdir().expect("temp home");
