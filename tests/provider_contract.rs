@@ -1560,6 +1560,7 @@ async fn chat_provider_sends_images_as_openai_compatible_content_parts() {
             &[AgentMessage::UserWithImages {
                 content: "What is this?".to_string(),
                 images: vec![agent_rs::agent::ImageAttachment {
+                    label: None,
                     media_type: "image/png".to_string(),
                     data: "aGVsbG8=".to_string(),
                 }],
@@ -1627,6 +1628,7 @@ async fn chat_provider_sends_screenshot_tool_image_to_vision_model() {
                     subagent_usages: Vec::new(),
                     context_edit: None,
                     images: vec![ImageAttachment {
+                        label: None,
                         media_type: "image/png".into(),
                         data: "aGVsbG8=".into(),
                     }],
@@ -1666,6 +1668,7 @@ async fn responses_provider_sends_images_as_input_image_parts() {
             &[AgentMessage::UserWithImages {
                 content: "Read this".to_string(),
                 images: vec![agent_rs::agent::ImageAttachment {
+                    label: None,
                     media_type: "image/jpeg".to_string(),
                     data: "/9j/".to_string(),
                 }],
@@ -1692,9 +1695,10 @@ async fn responses_provider_sends_images_as_input_image_parts() {
 }
 
 #[tokio::test]
-async fn providers_send_only_latest_desktop_image_without_mutating_history() {
+async fn providers_send_only_model_facing_images_without_mutating_history() {
     use agent_rs::agent::{ImageAttachment, ToolResult, ToolStatus};
     let image = |data: &str| ImageAttachment {
+        label: None,
         media_type: "image/png".into(),
         data: data.into(),
     };
@@ -1707,6 +1711,8 @@ async fn providers_send_only_latest_desktop_image_without_mutating_history() {
         ("browser-frame", "browser", "YnJvd3Nlcg=="),
         ("new-frame", "computer", "bmV3"),
         ("no-image", "computer", ""),
+        ("local-preview", "display_image", "cHJldmlldw=="),
+        ("generated-preview", "gen_image", "Z2VuZXJhdGVk"),
     ] {
         history.push(AgentMessage::Assistant(AssistantMessage {
             content: String::new(),
@@ -1767,7 +1773,11 @@ async fn providers_send_only_latest_desktop_image_without_mutating_history() {
         provider.complete(&history, &[]).await.unwrap();
         let requests = server.received_requests().await.unwrap();
         let body = std::str::from_utf8(&requests[0].body).unwrap();
-        assert!(!body.contains("base64,b2xk"));
+        for excluded in ["b2xk", "cHJldmlldw==", "Z2VuZXJhdGVk"] {
+            assert!(!body.contains(&format!("base64,{excluded}")));
+        }
+        assert!(body.contains("metadata for local-preview"));
+        assert!(body.contains("metadata for generated-preview"));
         for data in ["bmV3", "dXNlcg==", "YnJvd3Nlcg=="] {
             assert_eq!(body.matches(&format!("base64,{data}")).count(), 1);
         }
@@ -1816,6 +1826,7 @@ async fn responses_provider_sends_screenshot_tool_image_to_vision_model() {
                     subagent_usages: Vec::new(),
                     context_edit: None,
                     images: vec![ImageAttachment {
+                        label: None,
                         media_type: "image/png".into(),
                         data: "aGVsbG8=".into(),
                     }],

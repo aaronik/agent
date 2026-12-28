@@ -635,6 +635,39 @@ async fn fetch_live_example_dot_com() {
     assert!(output.to_lowercase().contains("example domain"));
 }
 
+const TEST_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWZkAAAAASUVORK5CYII=";
+
+#[tokio::test]
+async fn registry_turns_generated_base64_into_a_preview_and_file_fallback() {
+    let _env_lock = ENV_LOCK.lock().expect("env lock");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/images/generations"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": [{"b64_json": TEST_PNG}]})),
+        )
+        .mount(&server)
+        .await;
+    let _api_key = EnvGuard::set("OPENAI_API_KEY", "test-key");
+    let _base_url = EnvGuard::set("AGENT_BASE_URL", &server.uri());
+    let result = ToolRegistry::new().execute("generate".into(), "gen_image", json!({
+        "number":1,"model":"gpt-image-1","size":"1024x1024","prompt":"a test image","intent":"Generate a preview"
+    })).await;
+    assert_eq!(result.status, agent_rs::agent::ToolStatus::Success);
+    assert!(!result.content.contains(TEST_PNG));
+    assert_eq!(result.images.len(), 1);
+    let path = result
+        .content
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("Generated image: ")
+        .unwrap();
+    assert!(std::path::Path::new(path).is_file());
+    std::fs::remove_file(path).unwrap();
+}
+
 #[tokio::test]
 async fn gen_image_uses_configured_openai_endpoint() {
     let server = MockServer::start().await;

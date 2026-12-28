@@ -37,6 +37,7 @@ use crate::providers::{
 };
 use crate::session::types::SESSION_DIRECTORY_PREFIX;
 use crate::session::{Session, SessionStore};
+use crate::tools::image::image_path_type;
 use crate::tools::monitor::{MonitorManager, SessionMonitors};
 use crate::tools::spawn::{ACTIVITY_ENV, ACTIVITY_PREFIX, USAGE_PREFIX};
 use crate::tools::{SpawnState, ToolRegistry};
@@ -591,6 +592,9 @@ async fn run_with_args_and_prefill(
         };
         if !rendered_by_reedline {
             display.render_new_message(&user_message);
+        } else if let AgentMessage::UserWithImages { images, .. } = &user_message {
+            // Reedline already echoed dropped paths; only -i needs a label.
+            display.render_user_attachments(&images[..image_paths.len()]);
         }
         session.messages.push(user_message);
         store.save(session)?;
@@ -920,32 +924,39 @@ fn parse_user_input(
     input: &str,
     explicit_images: &[std::path::PathBuf],
 ) -> Result<ParsedUserInput, Box<dyn Error>> {
-    let mut image_paths = explicit_images.to_vec();
+    let (mut content, dragged_paths) = split_dragged_images(input);
+    let image_paths: Vec<_> = explicit_images
+        .iter()
+        .cloned()
+        .chain(dragged_paths)
+        .collect();
+    if content.trim().is_empty() && !image_paths.is_empty() {
+        content = "Describe this image.".into();
+    }
+    Ok(ParsedUserInput {
+        content,
+        images: load_image_attachments(&image_paths)?,
+    })
+}
+
+fn split_dragged_images(input: &str) -> (String, Vec<PathBuf>) {
+    let mut image_paths = Vec::new();
     let mut text_parts = Vec::new();
-    let mut found_dragged_image = false;
     for part in shell_words(input) {
         let candidate = part.trim_end_matches(['.', ',', ';', ':']);
-        let path = std::path::PathBuf::from(candidate);
-        if is_supported_image_path(&path) && path.is_file() {
+        let path = PathBuf::from(candidate);
+        if image_path_type(&path).is_some() && path.is_file() {
             image_paths.push(path);
-            found_dragged_image = true;
         } else {
             text_parts.push(part);
         }
     }
-    let content = if found_dragged_image {
-        text_parts.join(" ")
+    let content = if image_paths.is_empty() {
+        input.to_owned()
     } else {
-        input.to_string()
+        text_parts.join(" ")
     };
-    Ok(ParsedUserInput {
-        content: if content.trim().is_empty() && !image_paths.is_empty() {
-            "Describe this image.".to_string()
-        } else {
-            content
-        },
-        images: load_image_attachments(&image_paths)?,
-    })
+    (content, image_paths)
 }
 
 fn shell_words(input: &str) -> Vec<String> {
@@ -984,37 +995,18 @@ fn shell_words(input: &str) -> Vec<String> {
     words
 }
 
-fn is_supported_image_path(path: &std::path::Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
-    )
-}
-
 fn load_image_attachments(
-    paths: &[std::path::PathBuf],
+    paths: &[PathBuf],
 ) -> Result<Vec<crate::agent::ImageAttachment>, Box<dyn Error>> {
     paths
         .iter()
         .map(|path| {
-            let media_type = match path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .map(str::to_ascii_lowercase)
-                .as_deref()
-            {
-                Some("png") => "image/png",
-                Some("jpg" | "jpeg") => "image/jpeg",
-                Some("gif") => "image/gif",
-                Some("webp") => "image/webp",
-                _ => return Err(format!("unsupported image format: {}", path.display()).into()),
-            };
+            let media_type = image_path_type(path)
+                .ok_or_else(|| format!("unsupported image format: {}", path.display()))?;
             let bytes = std::fs::read(path)
                 .map_err(|err| format!("could not read image {}: {err}", path.display()))?;
             Ok(crate::agent::ImageAttachment {
+                label: Some(path.display().to_string()),
                 media_type: media_type.to_string(),
                 data: base64::engine::general_purpose::STANDARD.encode(bytes),
             })
@@ -1736,7 +1728,9 @@ fn load_or_create_session_with_files(
         } else {
             Some(resume)
         };
-        return Ok((store.load(id)?, Vec::new()));
+        let mut session = store.load(id)?;
+        refresh_builtin_prompt(&mut session);
+        return Ok((session, Vec::new()));
     }
 
     let mut messages = Vec::new();
@@ -2329,6 +2323,7 @@ async fn handle_slash_command(
                 *monitors = SessionMonitors::new();
             }
             *session = resumed_session;
+            refresh_builtin_prompt(session);
             *allow_git_writes = session.allow_git_writes;
             let resumed_model = session.saved_model().unwrap_or(model_name).to_string();
             replay_session(session, display);
@@ -2626,8 +2621,19 @@ fn build_loop_runner(
     ))
 }
 
+const BUILT_IN_PROMPT: &str = "You are a highly autonomous AI command line agent designed to help users with software engineering tasks, system operations, research, and problem-solving. Be concise, direct, and action-oriented. You may create reusable skills as SKILL.md files under ~/.agent/skills/<name>/ for the user or .agent/skills/<name>/ for the current project. A skill may start with YAML-like frontmatter containing name and description, followed by its instructions; users invoke it as /<name> [arguments]. This terminal does not render LaTeX; write equations in readable plain text or Unicode instead, unless the user explicitly requests LaTeX.";
+const INLINE_IMAGE_INSTRUCTION: &str = "To show a local image in your reply, put Markdown image syntax on its own line, for example ![Chart](./chart.png). For paths with spaces, use ![Chart](<./my chart.png>).";
+
 fn system_prompt() -> String {
-    "You are a highly autonomous AI command line agent designed to help users with software engineering tasks, system operations, research, and problem-solving. Be concise, direct, and action-oriented. You may create reusable skills as SKILL.md files under ~/.agent/skills/<name>/ for the user or .agent/skills/<name>/ for the current project. A skill may start with YAML-like frontmatter containing name and description, followed by its instructions; users invoke it as /<name> [arguments]. This terminal does not render LaTeX; write equations in readable plain text or Unicode instead, unless the user explicitly requests LaTeX.".to_string()
+    format!("{BUILT_IN_PROMPT} {INLINE_IMAGE_INSTRUCTION}")
+}
+
+fn refresh_builtin_prompt(session: &mut Session) {
+    if let Some(AgentMessage::System { content }) = session.messages.first_mut()
+        && content == BUILT_IN_PROMPT
+    {
+        *content = system_prompt();
+    }
 }
 
 fn command_mode_system_prompt() -> String {
@@ -3349,6 +3355,32 @@ mod tests {
     }
 
     #[test]
+    fn resumed_legacy_builtin_prompt_teaches_inline_images_without_touching_other_memory() {
+        let custom = AgentMessage::System {
+            content: "Custom project instructions".into(),
+        };
+        let mut session = Session::new(
+            "legacy".into(),
+            vec![
+                AgentMessage::System {
+                    content: BUILT_IN_PROMPT.into(),
+                },
+                custom.clone(),
+            ],
+        );
+        refresh_builtin_prompt(&mut session);
+        refresh_builtin_prompt(&mut session);
+        assert_eq!(
+            session.messages[0]
+                .content()
+                .matches("Markdown image syntax")
+                .count(),
+            1
+        );
+        assert_eq!(session.messages[1], custom);
+    }
+
+    #[test]
     fn system_prompt_requests_terminal_friendly_math() {
         let prompt = system_prompt();
         assert!(prompt.contains("terminal"), "{prompt}");
@@ -3736,6 +3768,7 @@ mod tests {
         assert_eq!(parsed.content, "what is this?");
         assert_eq!(parsed.images.len(), 1);
         assert_eq!(parsed.images[0].media_type, "image/png");
+        assert_eq!(parsed.images[0].label.as_deref(), image.to_str());
     }
 
     #[test]

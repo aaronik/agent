@@ -45,8 +45,12 @@ impl ToolResult {
         self.name == "computer" && !self.images.is_empty()
     }
 
+    pub(crate) fn has_model_images(&self) -> bool {
+        !self.images.is_empty() && !matches!(self.name.as_str(), "display_image" | "gen_image")
+    }
+
     pub(crate) fn include_images(&self, latest_desktop: Option<&Self>) -> bool {
-        !self.images.is_empty()
+        self.has_model_images()
             && (!self.is_desktop_image()
                 || latest_desktop.is_some_and(|latest| std::ptr::eq(self, latest)))
     }
@@ -84,6 +88,9 @@ pub struct AssistantMessage {
 pub struct ImageAttachment {
     pub media_type: String,
     pub data: String,
+    /// Local display label, not sent to providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

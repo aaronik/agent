@@ -160,6 +160,12 @@ In an interactive text chat, drag an image from Finder into the
 prompt, optionally add a question, and press Enter. This works on any turn, including resumed
 chats. PNG, JPEG, GIF, and WebP files are supported. The selected model must support vision.
 
+Dropped images stay as editable paths in the prompt and are still sent to the model as
+attachments. Only assistant replies show thumbnails. To place a local image in a reply,
+use Markdown such as `![Chart](./chart.png)`. Remote images stay links and are not fetched.
+In iTerm2, previews fit within roughly 20 columns × 20 rows. Command-click the thumbnail
+to open the full-size image. Other terminals show the path instead.
+
 Refresh cached LiteLLM pricing data:
 
 ```sh

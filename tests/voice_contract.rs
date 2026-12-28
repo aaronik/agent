@@ -249,6 +249,7 @@ fn realtime_screenshot_tool_output_includes_image_item() {
         subagent_usages: Vec::new(),
         context_edit: None,
         images: vec![ImageAttachment {
+            label: None,
             media_type: "image/png".into(),
             data: "aGVsbG8=".into(),
         }],
@@ -404,6 +405,7 @@ fn realtime_history_sends_image_input() {
     let events = conversation_item_create_events(&[AgentMessage::UserWithImages {
         content: "What is in this image?".to_string(),
         images: vec![agent_rs::agent::ImageAttachment {
+            label: None,
             media_type: "image/png".to_string(),
             data: "aGVsbG8=".to_string(),
         }],
@@ -577,6 +579,7 @@ async fn realtime_replaces_desktop_image_from_replay_and_live_results() {
         status: ToolStatus::Success,
         content: r#"{"width":1600,"height":1000}"#.into(),
         images: vec![ImageAttachment {
+            label: None,
             media_type: "image/jpeg".into(),
             data: "abc".into(),
         }],

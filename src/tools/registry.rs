@@ -16,7 +16,7 @@ use crate::tools::fetch::{FetchArgs, fetch};
 use crate::tools::files::{
     ReadFileArgs, SearchReplaceArgs, WriteFileArgs, read_file, search_replace, write_file,
 };
-use crate::tools::image::{GenImageArgs, gen_image};
+use crate::tools::image::{GenImageArgs, gen_image, generated_images};
 use crate::tools::monitor::{MonitorArgs, MonitorManager};
 use crate::tools::output::truncate_tool_output;
 use crate::tools::shell::{RunShellCommandArgs, run_shell_command_cancellable};
@@ -87,7 +87,10 @@ impl ToolRegistry {
                 "search_replace",
                 "Perform a targeted edit by replacing exact text in an existing file. Prefer this over `write_file` for small or localized modifications. Use when the original text can be matched exactly.",
             ),
-            definition::<GenImageArgs>("gen_image", "Generate images with the OpenAI image API."),
+            definition::<GenImageArgs>(
+                "gen_image",
+                "Generate new images with the OpenAI image API. Image data is saved to a local file. To show it to the user, include that path in a Markdown image in your reply.",
+            ),
             definition::<CommunicateArgs>(
                 "communicate",
                 "Send a brief, user-visible progress update. Use this proactively before starting a multi-step task, at meaningful milestones or when the plan changes, before lengthy checks, and when blocked or waiting. Say what you are doing or what happened. Do not use it for every tool call or a trivial task. This is an intermediate update, not the final answer.",
@@ -245,6 +248,30 @@ impl ToolRegistry {
             return result;
         }
 
+        if name == "gen_image" {
+            let output = match serde_json::from_value::<GenImageArgs>(arguments) {
+                Ok(args) => gen_image(args)
+                    .await
+                    .and_then(|response| generated_images(&response)),
+                Err(error) => Err(format!("invalid tool arguments: {error}")),
+            };
+            let (status, content, images) = match output {
+                Ok((content, images)) => (ToolStatus::Success, content, images),
+                Err(error) => (ToolStatus::Error, error, Vec::new()),
+            };
+            let mut result = tool_result(
+                tool_call_id,
+                name,
+                status,
+                content,
+                Vec::new(),
+                started,
+                false,
+            );
+            result.images = images;
+            return result;
+        }
+
         let preserve_browser_snapshot = name == "browser" && arguments["action"] == "snapshot";
         let browser_screenshot = name == "browser" && arguments["action"] == "screenshot";
         let mut subagent_usages = Vec::new();
@@ -270,10 +297,6 @@ impl ToolRegistry {
             },
             "search_replace" => match serde_json::from_value::<SearchReplaceArgs>(arguments) {
                 Ok(args) => search_replace(args).await,
-                Err(err) => Err(format!("invalid tool arguments: {err}")),
-            },
-            "gen_image" => match serde_json::from_value::<GenImageArgs>(arguments) {
-                Ok(args) => gen_image(args).await,
                 Err(err) => Err(format!("invalid tool arguments: {err}")),
             },
             "communicate" => match serde_json::from_value::<CommunicateArgs>(arguments) {
@@ -365,6 +388,7 @@ fn parse_browser_screenshot(content: &str) -> Result<(String, ImageAttachment), 
             response["tab_id"]
         ),
         ImageAttachment {
+            label: None,
             media_type: "image/png".into(),
             data: data.into(),
         },

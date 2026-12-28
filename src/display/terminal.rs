@@ -6,14 +6,16 @@ use chrono::Local;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+mod inline_image;
 mod live;
 mod markdown_stream;
 mod markdown_table;
 mod spawn_activity;
 pub use live::LiveRenderer;
 pub use markdown_stream::AssistantMarkdownStream;
+use markdown_stream::{MarkdownBlock, markdown_images};
 
-use crate::agent::{AgentMessage, ToolCall, ToolResult, ToolStatus};
+use crate::agent::{AgentMessage, ImageAttachment, ToolCall, ToolResult, ToolStatus};
 use crate::tools::SpawnActivity;
 
 const RESET: &str = "\x1b[0m";
@@ -55,20 +57,26 @@ struct AssistantReply {
 }
 
 impl AssistantReply {
+    #[cfg(test)]
     fn push(&mut self, text: &str) -> String {
         let rendered = self.markdown.push(text);
         self.separate(rendered)
     }
 
+    #[cfg(test)]
     fn finish(&mut self) -> String {
         let rendered = self.markdown.finish();
         let mut output = self.separate(rendered);
+        self.finish_line(&mut output);
+        output
+    }
+
+    fn finish_line(&mut self, output: &mut String) {
         if !output.is_empty() && !output.ends_with('\n') {
             output.push('\n');
         }
         self.started = false;
         self.pending_breaks = 0;
-        output
     }
 
     fn separate(&mut self, rendered: String) -> String {
@@ -132,6 +140,7 @@ mod assistant_reply_tests {
 #[derive(Debug)]
 pub struct TerminalDisplay {
     live_enabled: bool,
+    inline_images: bool,
     active_calls: Mutex<HashMap<String, ActiveToolCall>>,
     assistant_stream: Mutex<AssistantReply>,
     // Serialize whole rendering transactions, not just individual print! calls.
@@ -148,6 +157,12 @@ impl TerminalDisplay {
     pub fn new() -> Self {
         Self {
             live_enabled: std::env::var("AGENT_NO_LIVE").ok().as_deref() != Some("1"),
+            inline_images: inline_image::supported(
+                io::stdout().is_terminal(),
+                std::env::var("TERM_PROGRAM").ok().as_deref(),
+                std::env::var("TERM").ok().as_deref(),
+                std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some(),
+            ),
             active_calls: Mutex::new(HashMap::new()),
             assistant_stream: Mutex::new(AssistantReply::default()),
             renderer: Mutex::new(None),
@@ -216,12 +231,7 @@ impl TerminalDisplay {
         let Some(renderer) = renderer.as_mut() else {
             return;
         };
-        let mut rendered = String::new();
-        if let Ok((width, height)) = crossterm::terminal::size()
-            && renderer.size() != (width.max(1), height.max(1))
-        {
-            rendered.push_str(&renderer.resize_at(width, height, terminal_cursor_position()));
-        }
+        let mut rendered = Self::resize_if_needed(renderer);
         rendered.push_str(&update(renderer));
         write_render_transaction(&rendered, true);
     }
@@ -236,19 +246,51 @@ impl TerminalDisplay {
         let Ok(mut renderer) = self.renderer.lock() else {
             return;
         };
-        let rendered = if let Some(renderer) = renderer.as_mut() {
-            let mut rendered = String::new();
-            if let Ok((width, height)) = crossterm::terminal::size()
-                && renderer.size() != (width.max(1), height.max(1))
-            {
-                rendered.push_str(&renderer.resize_at(width, height, terminal_cursor_position()));
-            }
+        if let Some(renderer) = renderer.as_mut() {
+            let mut rendered = Self::resize_if_needed(renderer);
             rendered.push_str(&update(renderer));
-            rendered
+            write_render_transaction(&rendered, true);
         } else {
-            text.to_string()
+            write_render_transaction(text, false);
+        }
+    }
+
+    fn resize_if_needed(renderer: &mut LiveRenderer) -> String {
+        if let Ok((width, height)) = crossterm::terminal::size()
+            && renderer.size() != (width.max(1), height.max(1))
+        {
+            renderer.resize_at(width, height, terminal_cursor_position())
+        } else {
+            String::new()
+        }
+    }
+
+    fn output_reply_image(&self, text: &str, image: &ImageAttachment) -> bool {
+        if !self.inline_images {
+            return false;
+        }
+        let mut preview = String::new();
+        let (width, height) = inline_image::thumbnail_size(image);
+        if !inline_image::encode_thumbnail(image, &mut preview, width, height) {
+            return false;
+        }
+        let Ok(mut renderer) = self.renderer.lock() else {
+            return false;
         };
-        write_render_transaction(&rendered, renderer.is_some());
+        if let Some(renderer) = renderer.as_mut() {
+            let mut rendered = Self::resize_if_needed(renderer);
+            rendered.push_str(&renderer.begin_output(text));
+            rendered.push_str(&preview);
+            write_render_transaction(&rendered, false);
+            let cursor = io::stdin()
+                .is_terminal()
+                .then(terminal_cursor_position)
+                .flatten();
+            write_render_transaction(&renderer.resume_after_image(cursor), true);
+        } else {
+            write_render_transaction(&format!("{text}{preview}"), false);
+        }
+        true
     }
 
     pub fn render_turn_submitted(&self, status_line: &str, session_id: &str) {
@@ -323,17 +365,92 @@ impl TerminalDisplay {
 
     pub fn render_assistant_delta(&self, text: &str) {
         if let Ok(mut stream) = self.assistant_stream.lock() {
-            self.output(&stream.push(text));
+            let blocks = stream.markdown.push_blocks(text);
+            self.render_assistant_blocks(&mut stream, blocks, false);
         }
     }
 
     pub fn finish_assistant_stream(&self) {
         if let Ok(mut stream) = self.assistant_stream.lock() {
-            self.output(&stream.finish());
+            let blocks = stream.markdown.finish_blocks();
+            self.render_assistant_blocks(&mut stream, blocks, true);
         }
     }
 
-    fn render_user_input(&self, content: &str, attachments: Option<usize>) {
+    fn render_assistant_blocks(
+        &self,
+        stream: &mut AssistantReply,
+        blocks: Vec<MarkdownBlock>,
+        finish: bool,
+    ) {
+        let mut text = String::new();
+        for block in blocks {
+            self.render_assistant_part(stream, &block.source, || block.render(), &mut text);
+        }
+        if finish {
+            stream.finish_line(&mut text);
+        }
+        self.output(&text);
+    }
+
+    fn render_assistant_part(
+        &self,
+        stream: &mut AssistantReply,
+        source: &str,
+        default: impl FnOnce() -> String,
+        text: &mut String,
+    ) {
+        let images = markdown_images(source);
+        if images.is_empty() {
+            text.push_str(&stream.separate(default()));
+            return;
+        }
+        let mut start = 0;
+        let mut prose = String::new();
+        for (span, alt, reference) in images {
+            prose.push_str(&source[start..span.start]);
+            start = span.end;
+            let alt = if alt.trim().is_empty() { "Image" } else { &alt };
+            if let Some(image) = self
+                .inline_images
+                .then(|| reply_image(&reference))
+                .flatten()
+            {
+                if !prose.trim().is_empty() {
+                    text.push_str(&stream.separate(format_markdown(prose.trim_end())));
+                    if !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                }
+                text.push_str(
+                    &stream.separate(format!("{DIM}{}{RESET}\n", working_input_preview(alt))),
+                );
+                if self.output_reply_image(text, &image) {
+                    text.clear();
+                } else {
+                    text.push_str(&format!("({})\n", working_input_preview(&reference)));
+                }
+                prose.clear();
+            } else {
+                // Remote images stay links; missing or unsupported local files
+                // keep a readable path. No network requests during rendering.
+                match url::Url::parse(&reference) {
+                    Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                        prose.push_str(&source[span.start + 1..span.end]);
+                    }
+                    _ => {
+                        prose.push_str(&format!("{alt} ({reference})"));
+                    }
+                }
+            }
+        }
+        prose.push_str(&source[start..]);
+        if !prose.trim().is_empty() {
+            text.push_str(&stream.separate(format_markdown(prose.trim_start_matches(' '))));
+        }
+    }
+
+    fn render_user_input(&self, content: &str, images: &[ImageAttachment]) {
         use reedline::{DefaultPrompt, Prompt, PromptEditMode, PromptViMode};
 
         // Sessions save the message, not the original prompt's directory or
@@ -357,10 +474,29 @@ impl TerminalDisplay {
         for line in lines {
             rendered.push_str(&format!("{continuation}{INPUT_COLOR}{line}{RESET}\n"));
         }
-        if let Some(count) = attachments {
-            rendered.push_str(&format!("[attached {count} image(s)]\n"));
-        }
+        rendered.push_str(&self.attachment_fallback(images));
         self.output(&rendered);
+    }
+
+    fn attachment_fallback(&self, images: &[ImageAttachment]) -> String {
+        let mut text = String::new();
+        for image in images {
+            if let Some(label) = &image.label {
+                text.push_str(&format!(
+                    "[attached image: {}]\n",
+                    working_input_preview(label)
+                ));
+            } else {
+                text.push_str("[attached image]\n");
+            }
+        }
+        text
+    }
+
+    pub(crate) fn render_user_attachments(&self, images: &[ImageAttachment]) {
+        if !images.is_empty() {
+            self.output(&self.attachment_fallback(images));
+        }
     }
 
     pub fn render_new_message(&self, message: &AgentMessage) {
@@ -372,17 +508,24 @@ impl TerminalDisplay {
                     sanitize_terminal_text(content)
                 ));
             }
-            AgentMessage::User { content } => self.render_user_input(content, None),
+            AgentMessage::User { content } => self.render_user_input(content, &[]),
             AgentMessage::UserWithImages { content, images } => {
-                self.render_user_input(content, Some(images.len()));
+                self.render_user_input(content, images);
             }
             AgentMessage::Assistant(assistant) => {
                 if !assistant.content.trim().is_empty() {
-                    self.output(&format!(
-                        "\n{}\n",
-                        self.format_assistant_content(&assistant.content)
-                            .trim_matches('\n')
-                    ));
+                    let source = sanitize_terminal_text(&assistant.content);
+                    if markdown_images(&source).is_empty() {
+                        self.output(&format!(
+                            "\n{}\n",
+                            self.format_assistant_content(&source).trim_matches('\n')
+                        ));
+                    } else {
+                        let mut stream = AssistantReply::default();
+                        let mut blocks = stream.markdown.push_blocks(&source);
+                        blocks.extend(stream.markdown.finish_blocks());
+                        self.render_assistant_blocks(&mut stream, blocks, true);
+                    }
                 }
             }
         }
@@ -655,6 +798,32 @@ fn visual_status(status: ToolStatus, exit_code: Option<i32>) -> VisualToolStatus
     }
 }
 
+fn reply_image(reference: &str) -> Option<ImageAttachment> {
+    use crate::tools::image::{image_path_type, load_local_image};
+    use std::path::{Path, PathBuf};
+    if reference.chars().any(char::is_control) {
+        return None;
+    }
+    let path = match url::Url::parse(reference) {
+        Ok(url) if url.scheme() == "file" => url.to_file_path().ok()?,
+        Ok(_) => return None,
+        Err(_) if reference.starts_with("//") => return None,
+        Err(_) => {
+            let path = Path::new(reference);
+            if path.is_file() || !reference.contains('%') {
+                PathBuf::from(path)
+            } else {
+                // Markdown authors may percent-encode spaces in a local path.
+                let absolute = std::path::absolute(path).ok()?;
+                let raw_url = format!("file://{}", absolute.to_str()?);
+                url::Url::parse(&raw_url).ok()?.to_file_path().ok()?
+            }
+        }
+    };
+    image_path_type(&path)?;
+    load_local_image(&path).ok()
+}
+
 fn tool_label(name: &str) -> &str {
     match name {
         "run_shell_command" => "Shell",
@@ -664,6 +833,8 @@ fn tool_label(name: &str) -> &str {
         "browser" => "Browser",
         "anonymous_browser_session" => "Browser script",
         "fetch" => "Fetch",
+        "display_image" => "Show image",
+        "gen_image" => "Generate image",
         "spawn" => "Subagents",
         "manage_tool_output" => "Tool context",
         _ => name,

@@ -11,9 +11,43 @@ pub struct AssistantMarkdownStream {
     table_candidate: Option<String>,
 }
 
+pub(super) struct MarkdownBlock {
+    pub source: String,
+    literal: bool,
+    trim_final_newline: bool,
+}
+
+impl MarkdownBlock {
+    pub fn render(&self) -> String {
+        if self.literal {
+            return self.source.clone();
+        }
+        let mut rendered = format_markdown(&self.source);
+        if self.trim_final_newline && rendered.ends_with('\n') {
+            rendered.pop();
+        }
+        rendered
+    }
+}
+
+fn formatted(source: String) -> MarkdownBlock {
+    MarkdownBlock {
+        source,
+        literal: false,
+        trim_final_newline: false,
+    }
+}
+
 impl AssistantMarkdownStream {
     pub fn push(&mut self, text: &str) -> String {
-        let mut out = String::new();
+        self.push_blocks(text)
+            .iter()
+            .map(MarkdownBlock::render)
+            .collect()
+    }
+
+    pub(super) fn push_blocks(&mut self, text: &str) -> Vec<MarkdownBlock> {
+        let mut out = Vec::new();
         for character in sanitize_terminal_text(text).chars() {
             self.pending_line.push(character);
             if character != '\n' {
@@ -23,82 +57,125 @@ impl AssistantMarkdownStream {
             if let Some((marker, length)) = self.fence {
                 self.block.push_str(&line);
                 if closes_fence(&line, marker, length) {
-                    out.push_str(&format_markdown(&std::mem::take(&mut self.block)));
+                    out.push(formatted(std::mem::take(&mut self.block)));
                     self.fence = None;
                 }
             } else if let Some(fence) = opening_fence(&line) {
-                out.push_str(&self.flush_table());
+                self.flush_table(&mut out);
                 self.fence = Some(fence);
                 self.block = line;
             } else if !self.table.is_empty() {
                 if is_table_row(&line) {
                     self.table.push_str(&line);
                 } else {
-                    out.push_str(&self.flush_table());
-                    out.push_str(&self.render_prose_line(&line));
+                    self.flush_table(&mut out);
+                    self.push_prose_line(line, &mut out);
                 }
             } else if let Some(candidate) = self.table_candidate.take() {
                 if is_table_separator(&line) {
                     self.table = candidate;
                     self.table.push_str(&line);
                 } else {
-                    out.push_str(&format_markdown(&candidate));
-                    out.push_str(&self.render_prose_line(&line));
+                    out.push(formatted(candidate));
+                    self.push_prose_line(line, &mut out);
                 }
             } else {
-                out.push_str(&self.render_prose_line(&line));
+                self.push_prose_line(line, &mut out);
             }
         }
         out
     }
 
-    fn render_prose_line(&mut self, line: &str) -> String {
-        if fence_parts(line).is_some_and(|(_, length, _)| length >= 3) {
-            return line.to_string();
+    fn push_prose_line(&mut self, line: String, out: &mut Vec<MarkdownBlock>) {
+        if fence_parts(&line).is_some_and(|(_, length, _)| length >= 3) {
+            out.push(MarkdownBlock {
+                source: line,
+                literal: true,
+                trim_final_newline: false,
+            });
+        } else if is_table_row(&line) {
+            self.table_candidate = Some(line);
+        } else {
+            out.push(formatted(line));
         }
-        if is_table_row(line) {
-            self.table_candidate = Some(line.to_string());
-            return String::new();
-        }
-        format_markdown(line)
     }
 
-    fn flush_table(&mut self) -> String {
-        let mut out = format_markdown(&std::mem::take(&mut self.table));
-        if let Some(candidate) = self.table_candidate.take() {
-            out.push_str(&format_markdown(&candidate));
+    fn flush_table(&mut self, out: &mut Vec<MarkdownBlock>) {
+        if !self.table.is_empty() {
+            out.push(formatted(std::mem::take(&mut self.table)));
         }
-        out
+        if let Some(candidate) = self.table_candidate.take() {
+            out.push(formatted(candidate));
+        }
     }
 
     /// Flush incomplete blocks on message completion, cancellation, or error.
-    /// Reset at every message boundary so a fence cannot swallow the next turn.
     pub fn finish(&mut self) -> String {
+        self.finish_blocks()
+            .iter()
+            .map(MarkdownBlock::render)
+            .collect()
+    }
+
+    pub(super) fn finish_blocks(&mut self) -> Vec<MarkdownBlock> {
         let mut state = std::mem::take(self);
-        // The last row may not end with a newline. Fit all rows together so
-        // the earlier columns don't use widths chosen without that last row.
-        let final_row_without_newline =
-            !state.table.is_empty() && is_table_row(&state.pending_line);
-        if final_row_without_newline {
+        let final_table_row = !state.table.is_empty() && is_table_row(&state.pending_line);
+        if final_table_row {
             state.table.push_str(&state.pending_line);
             state.pending_line.clear();
         }
-        let mut out = state.flush_table();
-        if final_row_without_newline && out.ends_with('\n') {
-            out.pop();
+        let mut out = Vec::new();
+        state.flush_table(&mut out);
+        if final_table_row && let Some(block) = out.last_mut() {
+            block.trim_final_newline = true;
         }
         if state.fence.is_some() || opening_fence(&state.pending_line).is_some() {
             state.block.push_str(&state.pending_line);
-            out.push_str(&format_markdown(&state.block));
+            out.push(formatted(state.block));
         } else if !state.pending_line.is_empty() {
-            let mut rendered = format_markdown(&state.pending_line);
-            if !state.pending_line.ends_with('\n') && rendered.ends_with('\n') {
-                rendered.pop();
-            }
-            out.push_str(&rendered);
+            let mut block = formatted(state.pending_line);
+            block.trim_final_newline = true;
+            out.push(block);
         }
         out
     }
+}
+
+/// Markdown image spans from the parser, so code, escaping and paths with
+/// spaces have the same meaning in streaming replies and session replay.
+pub(super) fn markdown_images(source: &str) -> Vec<(std::ops::Range<usize>, String, String)> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    if !source.contains("![") {
+        return Vec::new();
+    }
+    let mut images = Vec::new();
+    let mut current: Option<(std::ops::Range<usize>, String, String)> = None;
+    let mut depth = 0;
+    for (event, span) in Parser::new(source).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                if depth == 0 {
+                    current = Some((span, String::new(), dest_url.into_string()));
+                }
+                depth += 1;
+            }
+            Event::End(TagEnd::Image) => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(image) = current.take()
+                {
+                    images.push(image);
+                }
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, alt, _)) = current.as_mut() {
+                    alt.push_str(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+    images
 }
 
 fn is_table_row(line: &str) -> bool {
@@ -142,4 +219,23 @@ fn closes_fence(line: &str, marker: char, length: usize) -> bool {
             && closing_length >= length
             && rest.trim_matches([' ', '\t', '\n']).is_empty()
     })
+}
+
+#[cfg(test)]
+mod local_image_tests {
+    use super::*;
+
+    #[test]
+    fn image_markup_is_parsed_in_stream_order_outside_code() {
+        let mut stream = AssistantMarkdownStream::default();
+        assert!(stream.push_blocks("Before ![chart](<./a ").is_empty());
+        let blocks = stream.push_blocks("b.png>) after\n```md\n![not shown](./code.png)\n```\n");
+        let mut images = blocks
+            .iter()
+            .flat_map(|block| markdown_images(&block.source));
+        let (_, alt, path) = images.next().unwrap();
+        assert_eq!((alt.as_str(), path.as_str()), ("chart", "./a b.png"));
+        assert!(images.next().is_none());
+        assert!(markdown_images(r"\![escaped](./x.png) `![code](./x.png)`").is_empty());
+    }
 }

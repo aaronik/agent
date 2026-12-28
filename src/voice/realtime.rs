@@ -90,7 +90,7 @@ impl RealtimeClient {
     pub async fn send_tool_result(&mut self, result: &ToolResult) -> Result<(), RealtimeError> {
         self.send_function_call_output(&result.tool_call_id, &result.content)
             .await?;
-        if !result.images.is_empty() {
+        if result.has_model_images() {
             let item = tool_visual_item(result);
             let id = item["id"].as_str().map(str::to_owned);
             if id.is_some()

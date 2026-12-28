@@ -2853,6 +2853,37 @@ fn dragged_absolute_image_path_is_not_treated_as_a_slash_command() {
 }
 
 #[test]
+fn replayed_markdown_image_uses_a_readable_fallback_when_stdout_is_redirected() {
+    use agent_rs::agent::{AgentMessage, AssistantMessage};
+    use agent_rs::session::Session;
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::with_root(home.path().join(".agent"));
+    let mut session = Session::new("image-reply".into(), vec![AgentMessage::Assistant(AssistantMessage {
+        content: "Before\n![Chart](<./chart file.png>)\n![Remote](https://example.test/chart.png)\nAfter".into(),
+        tool_calls: vec![],
+        usage: None,
+        model: None,
+        metadata: Default::default(),
+    })]);
+    session.model = Some("mock".into());
+    store.save(&session).unwrap();
+    let output = agent_command()
+        .env("HOME", home.path())
+        .env("TERM_PROGRAM", "iTerm.app")
+        .args(["--resume", "image-reply", "--single"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let transcript = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        transcript.contains("Chart (./chart file.png)"),
+        "{transcript}"
+    );
+    assert!(transcript.contains("https://example.test/chart.png"));
+    assert!(!transcript.contains("\x1b]1337;"));
+}
+
+#[test]
 fn image_flag_accepts_an_image_in_single_text_mode() {
     let home = tempfile::tempdir().expect("temp home");
     let image = home.path().join("pixel.png");
@@ -2860,6 +2891,7 @@ fn image_flag_accepts_an_image_in_single_text_mode() {
 
     let output = agent_command()
         .env("HOME", home.path())
+        .env("TERM_PROGRAM", "iTerm.app")
         .args(["--model", "mock", "--single", "--image"])
         .arg(&image)
         .arg("describe this")
@@ -2871,6 +2903,9 @@ fn image_flag_accepts_an_image_in_single_text_mode() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let transcript = String::from_utf8_lossy(&output.stdout);
+    assert!(transcript.contains(&format!("[attached image: {}]", image.display())));
+    assert!(!transcript.contains("\x1b]1337;"));
     let sessions = std::fs::read_dir(home.path().join(".agent/sessions"))
         .expect("sessions directory")
         .collect::<Result<Vec<_>, _>>()
@@ -2886,6 +2921,7 @@ fn image_flag_accepts_an_image_in_single_text_mode() {
         .expect("multimodal user message");
     assert_eq!(user["content"], "describe this");
     assert_eq!(user["images"][0]["media_type"], "image/png");
+    assert_eq!(user["images"][0]["label"], image.to_str().unwrap());
 }
 
 #[tokio::test]

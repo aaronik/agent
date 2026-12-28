@@ -45,6 +45,23 @@ Automated screen-state regressions live in `tests/display_contract.rs` and use
 resizing, Unicode input layout, tiny windows, footer cleanup and long results.
 They complement rather than replace native terminal/reflow checks.
 
+## Inline image previews
+
+- In iTerm2, drop a PNG whose name contains spaces into the prompt. Continue
+  typing and edit in Vim mode: the cursor should stay visible and there should
+  be one editable prompt, with no graphics before or after submitting it.
+- Ask the model to show the image, or stream `![Chart](<./chart with spaces.png>)`
+  from a local chat-completion fixture. Confirm the reply is the only place the
+  image appears, with no separate link line. In native iTerm2, Command-click
+  the thumbnail to open the full-size image.
+  Try a wide image to check that it does not reserve a square of empty rows.
+  Repeat on resume and with `AGENT_NO_LIVE=1`.
+- Repeat with another terminal or redirect stdout. Confirm the output contains
+  the image path, not OSC 1337 or a base64 blob.
+- A headless PTY test can simulate iTerm2 by interpreting multipart OSC 1337 as
+  several occupied screen rows and answering cursor-position queries after
+  those rows. Treat this as a cursor/layout check, not a native image decode test.
+
 ## Realtime voice tool activity
 
 The Unix CLI parity regression runs in `cargo test` without audio hardware or

@@ -769,6 +769,7 @@ fn read_reply(mut value: Value) -> Output {
                 return Err("empty screenshot attachment");
             }
             Ok(ImageAttachment {
+                label: None,
                 media_type: "image/jpeg".into(),
                 data,
             })

@@ -237,8 +237,6 @@ impl LiveRenderer {
         self.spawn_rows.close(id);
         self.running_tools
             .retain(|(running_id, _, _)| running_id != id);
-        // output() clears the old transient area before appending the result,
-        // then redraws only the tools that are still running.
         self.output(completed)
     }
 
@@ -417,12 +415,40 @@ impl LiveRenderer {
     }
 
     pub fn output(&mut self, text: &str) -> String {
+        let mut out = self.begin_output(text);
+        out.push_str(&self.draw());
+        out
+    }
+
+    pub(super) fn begin_output(&mut self, text: &str) -> String {
         let mut out = self.clear();
         // The Unix input mode retains OPOST; explicit CRLF also works in raw
         // mode and in the terminal-state parser. Extra CR from ONLCR is harmless.
         let text = text.replace('\n', "\r\n");
         self.terminal.process(text.as_bytes());
         out.push_str(&text);
+        out
+    }
+
+    pub(super) fn resume_after_image(&mut self, cursor: Option<(u16, u16)>) -> String {
+        // The image protocol moves the real cursor by a variable number of
+        // rows. The vt100 parser doesn't know about graphics.
+        let (mut out, pos) = match cursor {
+            Some((col, row)) => (
+                String::new(),
+                format!(
+                    "\x1b[{};{}H",
+                    row.min(self.height - 1) + 1,
+                    col.min(self.width - 1) + 1
+                ),
+            ),
+            // Do not risk erasing image rows if the cursor query failed.
+            None => {
+                let pos = format!("\x1b[{};1H\r\n", self.height);
+                (pos.clone(), pos)
+            }
+        };
+        self.terminal.process(pos.as_bytes());
         out.push_str(&self.draw());
         out
     }
@@ -490,5 +516,22 @@ impl LiveRenderer {
         }
         out.push_str("\x1b[0m\x1b[?25h");
         out
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn redraw_after_external_image_does_not_erase_image_rows() {
+        let mut renderer = LiveRenderer::new(40, 16);
+        renderer.start_at("Working", Some((0, 0)));
+        let committed = renderer.begin_output("A preview\n");
+        assert!(!committed.contains("Working"));
+        let redrawn = renderer.resume_after_image(Some((0, 9)));
+        assert!(redrawn.contains("\x1b[11;1H\x1b[J"));
+        assert!(redrawn.contains("Working"));
+        assert_eq!(renderer.terminal.screen().cursor_position(), (9, 0));
     }
 }
